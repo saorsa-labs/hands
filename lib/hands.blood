@@ -1,0 +1,165 @@
+/// Lets a language model work: gives it tools, runs what it asks for, shows it the result, and goes on until it is done.
+///
+/// The model is only reached through `Model`, and everything a tool does goes through `Fence`.
+namespace hands
+
+/// A tool, as the model is told of it. `takes` is a JSON schema.
+@derive(Eq, Show)
+pub struct Tool { pub name: str, pub about: str, pub takes: str }
+
+/// The tools a model gets. Models that are good with a shell need no other. Smaller ones do better with all four.
+@derive(Copy, Eq, Show)
+pub enum Kit { Four, Shell }
+
+/// What the model asks for. `args` is as it came, and may be no JSON at all.
+@derive(Eq, Show, std.Json)
+pub struct Call { pub id: str, pub tool: str, pub args: str }
+
+/// One entry of the conversation.
+@derive(Eq, Show, std.Json)
+pub enum Word {
+    Rules(str)
+    You(str)
+    /// `thought` is what some models write before they speak. It goes back to them while they work on the same task.
+    Said { text: str, thought: str, calls: Vec<Call> }
+    Result { id: str, tool: str, text: str }
+}
+
+@derive(Eq, Show)
+pub struct Answer {
+    pub text: str = ""
+    pub thought: str = ""
+    /// Each has an id that no other call of the conversation has.
+    pub calls: Vec<Call> = []
+    /// It reached its limit before its end. What it asks for is not whole.
+    pub cut: bool = false
+    /// How many tokens the server read and wrote, when it says so.
+    pub read: Option<u64> = .None
+    pub wrote: Option<u64> = .None
+}
+
+/// Why there is no answer.
+@derive(Eq, Show)
+pub enum Trouble {
+    /// It is not `http://127.0.0.1:` with a port.
+    Elsewhere
+    /// Nobody listens there.
+    Silent
+    /// It wants a key, and this has none to give.
+    Key
+    NoModel
+    /// It is loading, or has too much to do. Trying again did not help.
+    Busy
+    /// The conversation is longer than the model can hold.
+    Full
+    /// It did not take the question, for this reason.
+    Refused { status: u16, why: str }
+    /// What came back is not an answer.
+    Odd
+    /// Nothing came for too long.
+    Slow
+    Stopped
+}
+
+/// The language model.
+pub service Model {
+    /// Asks it to go on. `on` hears each piece of what it says, thoughts too when the server does not set them apart, and "" again and again while nothing comes; at the
+    /// first no it ends as `Stopped`. `most` is how many tokens it may write.
+    fn ask(words: [Word], tools: [Tool], most: u64, on: (str) -> bool) -> Answer fails { Trouble }
+    /// How many tokens it can hold, when the server says so.
+    fn window() -> Option<u64>
+}
+
+/// One program to run in the project. `input` is written to its standard input.
+@derive(Eq, Show)
+pub struct Run { pub program: str, pub args: Vec<str>, pub input: Vec<u8> = [], pub seconds: u64 = 120, pub most_bytes: u64 = 65_536 }
+
+@derive(Eq, Show)
+pub enum End { Code(u8), Signal(i32), Late, Stopped }
+
+/// What came from one output. Of more than `most_bytes`, the first and the last part are kept, and `left_out` bytes lay
+/// between them, after the first `first` bytes.
+@derive(Eq, Show)
+pub struct Heard { pub bytes: Vec<u8> = [], pub first: u64 = 0, pub left_out: u64 = 0 }
+
+@derive(Eq, Show)
+pub struct Ran { pub end: End, pub out: Heard = Heard {}, pub err: Heard = Heard {} }
+
+/// The place where programs run. They reach the project and nothing else of yours, and no network.
+pub service Fence {
+    /// Runs it to its end, and ends everything that it started. Fails with the reason when it cannot be fenced in.
+    fn run(r: Run, go_on: () -> bool) -> Ran fails { Unfenced }
+}
+
+@derive(Eq, Show)
+pub struct Unfenced { pub why: str }
+
+/// May this be done? It is asked with the tool's real name and with arguments that are whole. There is no third answer: whoever wants to ask a person does so before answering.
+@derive(Eq, Show)
+pub enum Verdict { Yes, No(str) }
+
+/// What the model may use, for the whole job.
+@derive(Copy, Eq, Show)
+pub struct Limits { pub ms: u64 = 3_600_000, pub asks: u64 = 150, pub tokens: Option<u64> = .None }
+
+@derive(Eq, Show)
+pub struct Job {
+    pub task: str
+    /// Added to the rules, from whoever gives the task. Never from a file of the project.
+    pub rules: str = ""
+    pub kit: Kit = .Four
+    /// A shell command that succeeds when the work is right. It runs in the fence too.
+    pub check: str = ""
+    /// How many tokens the model holds, for a server that does not say.
+    pub window: Option<u64> = .None
+    pub limits: Limits = Limits {}
+    /// What was said before, to go on from there. `task` comes after it.
+    pub before: Vec<Word> = []
+}
+
+/// What happens, as it happens.
+@derive(Eq, Show)
+pub enum Event {
+    /// A piece of what it says, while it says it. What counts is the whole, which follows as `Said`.
+    Saying(str)
+    Said(str)
+    Doing(Call)
+    Did { id: str, tool: str, ok: bool, text: str }
+    /// The conversation was shortened, from so many tokens to so many, roughly.
+    Shortened { from: u64, to: u64 }
+    Checked { ok: bool, text: str }
+}
+
+@derive(Eq, Show)
+pub enum Close {
+    Done(str)
+    /// It says that it is done, but the check still fails.
+    Unproven(str)
+    /// It went on asking for the same.
+    Stuck
+    /// A limit is reached.
+    Spent
+    Stopped
+    Trouble(Trouble)
+    Unfenced(str)
+}
+
+@derive(Eq, Show)
+pub struct Used { pub ms: u64 = 0, pub asks: u64 = 0, pub tokens: u64 = 0 }
+
+@derive(Eq, Show)
+pub struct Finished { pub close: Close, pub used: Used, pub words: Vec<Word> }
+
+/// Text from elsewhere, safe to show: without signs that steer a terminal or turn the direction of writing, and with
+/// "..." for what goes beyond `most` characters.
+pub fn clean(s: str, most: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in s.chars() {
+        if c < 32 || (c >= 127 && c < 160) || (c >= 0x200b && c <= 0x200f) || (c >= 0x2028 && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) { continue }
+        if n == most { return "${out.trim()}..." }
+        out.push_scalar(c)
+        n += 1
+    }
+    out.trim()
+}

@@ -1,0 +1,94 @@
+/// What is written to standard output: one JSON object on each line, so that a program can follow the work.
+namespace hands_cli.lines
+
+/// How many characters of a result are shown. The model sees more.
+const SHOWN: u64 = 2_000
+
+@derive(std.Json)
+struct Said { event: str, text: str }
+@derive(std.Json)
+struct Doing { event: str, tool: str, args: str }
+@derive(std.Json)
+struct Did { event: str, tool: str, ok: bool, text: str }
+@derive(std.Json)
+struct Shortened { event: str, from: u64, to: u64 }
+@derive(std.Json)
+struct Checked { event: str, ok: bool, text: str }
+@derive(std.Json)
+struct End { event: str, how: str, text: str, why: str, ms: u64, asks: u64, tokens: u64 }
+
+/// Nothing for a piece without words, which only asks whether to go on.
+pub fn of(e: hands.Event) -> Option<str> {
+    .Some(match e {
+        // One line for each piece would be too many.
+        .Saying(_) => return .None
+        .Said(text) => if text.is_empty() { return .None } else { std.json.encode(Said { event: "said", text: text.clone() }) }
+        .Doing(c) => std.json.encode(Doing { event: "doing", tool: c.tool.clone(), args: c.args.clone() })
+        .Did { tool, ok, text, .. } => std.json.encode(Did { event: "did", tool: tool.clone(), ok, text: short(text) })
+        .Shortened { from, to } => std.json.encode(Shortened { event: "shortened", from, to })
+        .Checked { ok, text } => std.json.encode(Checked { event: "checked", ok, text: short(text) })
+    })
+}
+
+/// The last line.
+pub fn end(f: hands.Finished) -> str {
+    let (how, _) = close(f.close)
+    let text = ""
+    for w in f.words { if w is .Said { text: t, .. } { if !t.is_empty() { text = t.clone() } } }
+    if f.close is .Done(t) { text = t.clone() }
+    std.json.encode(End { event: "end", how, text, why: why(f.close), ms: f.used.ms, asks: f.used.asks, tokens: f.used.tokens })
+}
+
+/// What the program answers to whoever started it.
+pub fn code(c: hands.Close) -> u8 { close(c).1 }
+
+fn close(c: hands.Close) -> (str, u8) {
+    match c {
+        .Done(_) => ("done", 0)
+        .Unproven(_) => ("unproven", 1)
+        .Stuck => ("stuck", 1)
+        .Trouble(_) => ("trouble", 1)
+        .Unfenced(_) => ("unfenced", 1)
+        .Spent => ("spent", 3)
+        .Stopped => ("stopped", 4)
+    }
+}
+
+/// Why it is not done, for a person. Empty when it is.
+pub fn why(c: hands.Close) -> str {
+    match c {
+        .Done(_) => ""
+        .Unproven(_) => "The model says that it is done, but the check still fails."
+        .Stuck => "The model went on asking for the same."
+        .Trouble(t) => trouble(t)
+        .Unfenced(why) => "Nothing was run, because it could not be fenced in: ${short(why)}"
+        .Spent => "A limit was reached."
+        .Stopped => "Stopped."
+    }
+}
+
+fn trouble(t: hands.Trouble) -> str {
+    match t {
+        .Elsewhere => "The address has to look like http://127.0.0.1:8080. A model on another machine gets one from x0x-lend."
+        .Silent => "Nothing answers there."
+        .Key => "The server wants a key, or another one. Name a file that holds it with --key."
+        .NoModel => "There is no such model, or there are several and one has to be named with --model."
+        .Busy => "The server is loading or has too much to do, and trying again did not help."
+        .Full => "The conversation is longer than the model can hold."
+        .Refused { status, why } => "The server did not take the question ($status): ${short(why)}"
+        .Odd => "What came back is not an answer from a language model."
+        .Slow => "Nothing came for too long."
+        .Stopped => "Stopped."
+    }
+}
+
+fn short(text: str) -> str {
+    let n: u64 = 0
+    let out = ""
+    for c in text.chars() {
+        if n == SHOWN { return out }
+        std.text.push_scalar(mut out, c)
+        n += 1
+    }
+    out
+}

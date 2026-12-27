@@ -1,0 +1,108 @@
+/// Gives a job to a language model on this machine and lets it work in one folder.
+namespace hands_cli
+
+const HELP: str = "hands --at http://127.0.0.1:PORT [--model NAME] [--project FOLDER]\n\nThe task is read from standard input. What happens is written to standard output, one JSON object on each line.\n\n  --model NAME      which one, when the address has several\n  --project FOLDER  where it may read and write. The folder you are in, when you name none\n  --kit four|shell  the tools it gets: read, write, edit and bash, or bash alone. Four when you name none\n  --check COMMAND   succeeds when the work is right. Until then the work is not done\n  --rules FILE      more rules for the model\n  --window N        how many tokens the model holds, when its server does not say\n  --minutes N       at most so long. 60 when you name none\n  --asks N          at most so many requests. 150 when you name none\n  --tokens N        at most so many tokens\n  --keep FILE       keep the conversation there, and go on from it when it is there\n  --key FILE        the key for the server, when it wants one\n  --tools FOLDER    may be read too, for programs of your own. Can be given several times\n  --around          this program already runs in a sandbox, so it makes none\n\nIt ends with 0 done, 1 not done, 2 wrong use, 3 a limit was reached, 4 stopped.\n"
+
+const MOST_TASK: u64 = 1 << 20
+const MOST_RULES: u64 = 256 << 10
+/// What `poll` says of a pipe whose other end is closed. The same on macOS and Linux.
+const HANGUP: i16 = 16
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args: Vec<str> = []
+    while std.sys.Env.arg(args.len()) is .Some(a) { args.push(a) }
+    if args.contains("--help") { tell(HELP); return 0 }
+    let wish = hands_cli.wish.read(args) ?? { tell(HELP); return 2 }
+    let project = folder(wish.project)
+    if project.is_empty() { tell("There is no folder ${wish.project}.\n"); return 2 }
+    let job = hands.Job { task: "", kit: wish.kit, check: wish.check.clone(), window: wish.window, limits: wish.limits }
+    let (keep, key) = ("", "")
+    try {
+        // Not from the environment: on macOS other programs can read that, those of the model too.
+        if !wish.key.is_empty() { key = std.sys.Fs.read_regular_bounded_nofollow(hands_cli.kept.outside(wish.key, project)?, 4_096)?.to_str()?.trim() }
+        if !wish.rules.is_empty() { job.rules = std.sys.Fs.read_regular_bounded_nofollow(hands_cli.kept.outside(wish.rules, project)?, MOST_RULES)?.to_str()? }
+        if !wish.keep.is_empty() { keep = hands_cli.kept.outside(wish.keep, project)?; job.before = hands_cli.kept.load(keep)? }
+    } catch {
+        hands_cli.kept.Unkept { why } => { tell("$why\n"); return 2 }
+        _ => { tell("The file with the rules or the key could not be read.\n"); return 2 }
+    }
+    for c in key.chars() { if c <= 32 || c >= 127 { tell("The key has signs that no key has.\n"); return 2 } }
+    job.task = try { std.sys.Stdio.read_all_bytes(MOST_TASK)?.to_str()? } catch { _ => "" }
+    if job.task.trim().is_empty() { tell("The task has to come on standard input, as text of at most 1 MB.\n"); return 2 }
+    // Before any thread is started: on Linux only later ones leave these signals to the watcher. Children get them as usual.
+    let watch = try { std.sys.Signals.open([.Int, .Term, .Hup])? } catch { _ => { tell("It could not be made sure that this can be stopped.\n"); return 1 } }
+    defer { let _ = try std.sys.Signals.close(move watch) }
+    let signals = match std.sys.Signals.poll_fd(watch) { .Some(fd) => fd.raw_fd(), .None => -1 }
+    let done = provide { http.DnsLookup, std.tasks.PoolTasks, std.os.Libc } {
+        provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } { begin(wish, project, key, job, signals) }
+    }
+    if done.close is .Trouble(.Elsewhere) { tell("${hands_cli.lines.why(done.close)}\n"); return 2 }
+    let code = hands_cli.lines.code(done.close)
+    if !keep.is_empty() && !done.words.is_empty() {
+        try { hands_cli.kept.save(keep, done.words)? } catch { x => { tell("${x.why}\n"); if code == 0 { code = 1 } } }
+    }
+    if code != 0 { tell("${hands_cli.lines.why(done.close)}\n") }
+    let _ = say(hands_cli.lines.end(done))
+    code
+}
+
+/// Finds the model, makes the folder for this job, and takes it away when everything has ended.
+fn begin(wish: hands_cli.wish.Wish, project: str, key: str, job: hands.Job, signals: i32) -> hands.Finished needs { http.Client, std.tasks.Tasks, std.os.Libc, std.sys.Host } {
+    let found = race { try patient(wish, key), { while goes(signals) && (try std.tasks.sleep(std.time.millis(100))).is_ok() {}; std.Result.Err(hands.Trouble.Stopped) } }
+    let place = match found { .Ok(p) => p, .Err(.Stopped) => return never(.Stopped), .Err(t) => return never(.Trouble(t)) }
+    let own = try { fresh()? } catch { _ => return never(.Unfenced("There is no place for the files of this job.")) }
+    defer { if (try std.sys.Fs.remove_tree(own)).is_err() { tell("$own could not be removed.\n") } }
+    let ground = try { hands.fence.ground(project, own, folder(std.sys.Env.var("HOME") ?? ""), wish.tools.clone(), wish.around)? } catch { x => return never(.Unfenced(x.why)) }
+    provide { hands.Model.Http(place), hands.Fence.Os(ground) } {
+        let on = true
+        // Always yes: what it may do is limited by the fence.
+        hands.work.work(job, { _: hands.Call => hands.Verdict.Yes }, { e: hands.Event =>
+            if on && hands_cli.lines.of(e) is .Some(line) { on = say(line) }
+            on = on && goes(signals)
+            on
+        })
+    }
+}
+
+/// Finds the model, and waits while its server is still loading it.
+fn patient(wish: hands_cli.wish.Wish, key: str) -> hands.model.Place needs { http.Client, std.tasks.Tasks } fails { hands.Trouble } {
+    for ms in [1_000i64, 2_000, 4_000, 8_000, 15_000, 30_000] {
+        match try hands.model.find(wish.at, wish.model, key) { .Ok(p) => return p, .Err(t) => if t != .Busy { fail t } }
+        if (try std.tasks.sleep(std.time.millis(ms))).is_err() { fail hands.Trouble.Stopped }
+    }
+    hands.model.find(wish.at, wish.model, key)?
+}
+
+/// How it ends when nothing was begun.
+fn never(close: hands.Close) -> hands.Finished { hands.Finished { close: close.clone(), used: hands.Used {}, words: [] } }
+
+/// No signal to stop has come, and somebody still reads what is written. Without the second, a reader who has gone away
+/// would only be noticed at the next line, which can be minutes away.
+fn goes(signals: i32) -> bool needs { std.os.Libc } {
+    let look = std.os.poll_batch(signals, std.os.POLLIN)
+    // macOS tells of a closed end only when something is asked for.
+    look.items[1] = std.os.PollFd { fd: 1, events: std.os.POLLOUT, revents: 0 }
+    let _ = try std.os.Libc.poll(mut look, std.ffi.CNfds.from_u64(2), 0)
+    look.items[0].revents == 0 && look.items[1].revents & (std.os.POLLERR | HANGUP) == 0
+}
+
+/// The real path of a folder, or nothing.
+fn folder(path: str) -> str needs { std.sys.Fs } {
+    try {
+        let p = std.sys.Fs.resolve(path)?
+        if std.sys.Fs.stat(p)?.kind is .Dir { p } else { "" }
+    } catch { _ => "" }
+}
+
+/// A new folder that only this job has.
+fn fresh() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let name = std.enc.hex_str(std.sys.Random.bytes(8)?)
+    let own = std.path.join(std.sys.Fs.resolve(std.sys.temp_dir())?, "hands-$name")
+    std.sys.Fs.create_dir_mode(own, 0o700)?
+    own
+}
+
+/// Whether it was written.
+fn say(line: str) -> bool needs { std.sys.Stdio } { (try std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str("$line\n"))).is_ok() }
+
+fn tell(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_err_bytes_no_sigpipe(std.bytes.of_str(text)) }

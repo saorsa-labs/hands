@@ -1,0 +1,224 @@
+/// The tools on real files, in a folder of their own. The fence here is none: it only runs the program there.
+namespace hands.tools_tests
+
+const TICK: u64 = 20_000_000
+
+fn heard(all: [u8], most: u64) -> hands.Heard {
+    if all.len() <= most { return hands.Heard { bytes: all.to_vec(), first: all.len() } }
+    let half = most / 2
+    let kept = all[0..half].to_vec()
+    for b in all[all.len() - half..all.len()] { kept.push(b) }
+    hands.Heard { bytes: kept, first: half, left_out: all.len() - 2 * half }
+}
+
+/// A new folder, which goes away with the test.
+fn place() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } { std.r#test.TempDir.keep(move std.r#test.TempDir.new()?) }
+
+priv layer Open: hands.Fence needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let folder: str = place()?
+    fn run(r: hands.Run, go_on: () -> bool) -> hands.Ran fails { hands.Unfenced } {
+        let cmd = std.sys.command(r.program)
+        for a in r.args { cmd.args.push(a.clone()) }
+        cmd.cwd = folder.clone()
+        cmd.env = .Some([])
+        let kid = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions { own_group: true, ..std.sys.SpawnOptions.piped() })? } catch { e => fail hands.Unfenced { why: "$e" } }
+        // As if it were ended in the middle.
+        let given = if std.sys.Fs.exists("$folder/half") ?? false { r.input.len() / 2 } else { r.input.len() }
+        let _ = try kid.write_all(r.input.view_of()[..given])
+        kid.close_stdin()
+        let out = std.bytes.Bytes.new()
+        let err = std.bytes.Bytes.new()
+        let until = std.sys.Clock.now() + r.seconds * 1_000_000_000
+        let end: hands.End = .Late
+        let open = true
+        while true {
+            if open { open = (kid.read_stdout_within(mut out, TICK) ?? 1) > 0 }
+            let _ = try kid.read_stderr_within(mut err, 0)
+            if !go_on() { end = .Stopped; break }
+            if std.sys.Clock.now() > until { break }
+            if open { continue }
+            if (kid.wait_within(TICK) ?? .None) is .Some(x) {
+                while (kid.read_stderr_within(mut err, 0) ?? 0) > 0 {}
+                end = match x { .Code(c) => .Code(c), .Signal(n) => .Signal(n.to_i32()), .Unknown => .Late }
+                break
+            }
+        }
+        (move kid).abort()
+        hands.Ran { end, out: heard(out.view_of(), r.most_bytes), err: heard(err.view_of(), r.most_bytes) }
+    }
+}
+
+fn call(tool: str, args: str) -> hands.Call { hands.Call { id: "1", tool: tool.clone(), args: args.clone() } }
+
+fn go(tool: str, args: str) -> hands.tools.Acted needs { hands.Fence } {
+    try { hands.tools.act(call(tool, args), 60, || -> bool { true })? } catch { hands.Unfenced { why } => hands.tools.Acted { ok: false, text: "unfenced: $why" } }
+}
+
+fn args_of(tool: str, args: str) -> str {
+    match hands.tools.real(call(tool, args)) { .Ok(c) => "${c.tool} ${c.args}", .Err(why) => "no: $why" }
+}
+
+test "well-known other names are understood, and what is approved is what is done" {
+    for name in ["bash", "shell", "Shell", "functions.exec_command", "bash<|channel|>commentary", "run_shell_command", "default_api:run_terminal_cmd"] {
+        assert args_of(name, r#"{"cmd":"ls"}"#) == r#"bash {"command":"ls","seconds":120}"#
+    }
+    assert args_of("container.exec", r#"{"cmd":["bash","-lc","ls -l | wc"]}"#) == r#"bash {"command":"ls -l | wc","seconds":120}"#
+    assert args_of("bash", r#"{"command":["echo","it's $HOME"]}"#) == r#"bash {"command":"'echo' 'it'\\''s $HOME'","seconds":120}"#
+    assert args_of("ReadFile", r#"{"file_path":"a","offset":"5","limit":3.0,"why":"I want to"}"#) == r#"read {"path":"a","from":5,"lines":3}"#
+    assert args_of("view", r#"{"path":"a","start_line":5,"end_line":9}"#) == r#"read {"path":"a","from":5,"lines":5}"#
+    assert args_of("str_replace", r#"{"path":"a","old_str":"x","new_str":""}"#) == r#"edit {"path":"a","old":"x","new":""}"#
+    assert args_of("str_replace_based_edit_tool", r#"{"command":"create","path":"a","file_text":"x"}"#) == r#"write {"path":"a","content":"x"}"#
+    assert args_of("bash", r#""{\"command\":\"ls\",\"timeout_ms\":1500}""#) == r#"bash {"command":"ls","seconds":2}"#
+    assert args_of("bash", r#"{"command":"ls","workdir":"."}"#) == r#"bash {"command":"ls","seconds":120}"#
+    // Some know `timeout` in seconds, others in thousandths.
+    assert args_of("bash", r#"{"command":"ls","timeout":30}"#).ends_with(":30}") && args_of("bash", r#"{"command":"ls","timeout":30000}"#).ends_with(":30}")
+    // The real name counts, wherever the other stands. Saying it again changes nothing.
+    assert args_of("bash", r#"{"cmd":"rm -r x","command":"ls","seconds":7}"#) == r#"bash {"command":"ls","seconds":7}"#
+    for (tool, args) in [("bash", r#"{"command":"ls","seconds":7}"#), ("read", r#"{"path":"a","from":1,"lines":2000}"#), ("edit", r#"{"path":"a","old":"\n\"","new":""}"#), ("write", r#"{"path":"a","content":""}"#)] {
+        assert args_of(tool, args) == "$tool $args"
+    }
+}
+
+test "what is not whole or of the wrong kind is refused in words that help" {
+    for (tool, args, word) in [
+        ("grep", "{}", "no tool `grep`"), ("", "{}", "bash"), ("bash", "", "whole JSON"), ("bash", r#"{"command":"l"#, "whole JSON"), ("bash", "[]", "one JSON object")
+        ("bash", "{}", "needs `command`"), ("bash", r#"{"command":" "}"#, "empty"), ("bash", r#"{"command":"ls\u0000 x"}"#, "zero byte"), ("bash", r#"{"command":["ls",5]}"#, "string")
+        ("bash", r#"{"command":"ls","cwd":"x"}"#, "cd FOLDER"), ("bash", r#"{"command":"ls","seconds":-1}"#, "`seconds`"), ("bash", r#"{"command":"ls","seconds":"soon"}"#, "`seconds`")
+        ("read", r#"{"path":""}"#, "`path`"), ("write", r#"{"path":"~/a","content":"x"}"#, "no ~ here"), ("read", r#"{"path":"a\u0000b"}"#, "zero byte"), ("read", r#"{"path":7}"#, "has to be a string"), ("write", r#"{"path":"a","content":{"b":1}}"#, "`content` has to be a string")
+        ("edit", r#"{"path":"a","old":"x"}"#, "needs `new`"), ("edit", r#"{"path":"a","old":"x","new":null}"#, "needs `new`"), ("str_replace_editor", r#"{"command":"undo_edit","path":"a"}"#, "not known")
+    ] {
+        let said = args_of(tool, args)
+        assert said.starts_with("no: ") && said.contains(word)
+    }
+    let long = std.text.repeat("x", 200_000)
+    assert args_of("bash", "{\"command\":\"$long\"}").contains("too long")
+    assert args_of(long, "{}").len() < 300
+}
+
+test "each kit has its tools, and their schemas are JSON that names what is needed" {
+    assert hands.tools.all(.Four).map({ t => t.name.clone() }) == ["read", "write", "edit", "bash"]
+    assert hands.tools.all(.Shell).map({ t => t.name.clone() }) == ["bash"]
+    for t in hands.tools.all(.Four) { assert std.json.Value.parse(t.takes)?.get_view("required") is .Some(_) }
+}
+
+test "a file is written, read with its lines numbered, and read on" {
+    provide { std.sys.Host, Open } {
+        assert go("write", r#"{"path":"new/deep/a.txt","content":"one\ntwo\r\n\nfour"}"#) == hands.tools.Acted { ok: true, text: "Wrote new/deep/a.txt, 14 bytes." }
+        assert go("read", r#"{"path":"new/deep/a.txt"}"#).text == "1\tone\n2\ttwo\n3\t\n4\tfour\n"
+        assert go("read", r#"{"path":"new/deep/a.txt","from":2,"lines":2}"#).text == "2\ttwo\n3\t\n[There is more. Read on from line 4.]\n"
+        assert !go("read", r#"{"path":"new/deep/a.txt","from":9}"#).ok
+        assert go("read", r#"{"path":"new/deep/a.txt","from":99999999999999999999,"lines":18446744073709551615}"#).text.contains("whole number")
+        assert !go("read", r#"{"path":"new/deep/a.txt","from":18446744073709551615,"lines":18446744073709551615}"#).ok
+        let _ = go("write", r#"{"path":"empty","content":""}"#)
+        assert go("read", r#"{"path":"empty"}"#).text.contains("empty")
+    }
+}
+
+test "names that look like options or like shell are only names" {
+    provide { std.sys.Host, Open } {
+        for name in ["-rf", "-n/-e", "a b; touch hacked", "$$(touch hacked)", "`touch hacked`", "it's \"so\"", "--"] {
+            let p = std.json.encode(name)
+            assert go("write", "{\"path\":$p,\"content\":\"x\"}").ok
+            assert go("edit", "{\"path\":$p,\"old\":\"x\",\"new\":\"y\"}").ok
+            assert go("read", "{\"path\":$p}").text == "1\ty\n"
+        }
+        assert !go("read", r#"{"path":"hacked"}"#).ok
+    }
+}
+
+test "what is no text file is refused kindly" {
+    provide { std.sys.Host, Open } {
+        assert go("read", r#"{"path":"none"}"#).text.contains("no such file") && go("edit", r#"{"path":"none","old":"a","new":"b"}"#).text.contains("no such file")
+        assert go("read", r#"{"path":"."}"#).text.contains("folder") && !go("write", r#"{"path":".","content":"b"}"#).ok
+        assert go("bash", r#"{"command":"printf 'a\\0b' > zero; printf 'caf\\351 x' > latin; mkfifo pipe"}"#).ok
+        assert go("read", r#"{"path":"zero"}"#).text.contains("binary")
+        assert go("read", r#"{"path":"pipe"}"#).text.contains("not an ordinary file")
+        assert go("read", r#"{"path":"latin"}"#).ok
+        assert go("edit", r#"{"path":"latin","old":"x","new":"y"}"#).text.contains("UTF-8")
+        assert go("bash", r#"{"command":"od -An -c latin"}"#).text.contains("351")
+    }
+}
+
+test "a long file comes in parts that fit together, and a huge line does no harm" {
+    provide { std.sys.Host, Open } {
+        assert go("bash", r#"{"command":"seq 1 5000 > many; seq 1 30000 | sed 's/$/ and a good deal more/' > wide; head -c 300000 /dev/zero | tr '\\0' x > line; echo end >> line; echo last >> line"}"#).ok
+        let first = go("read", r#"{"path":"many"}"#).text
+        assert first.contains("\n2000\t2000\n[There is more. Read on from line 2001.]")
+        assert go("read", r#"{"path":"many","from":4999}"#).text == "4999\t4999\n5000\t5000\n"
+        // Read on as it says, and nothing is missing or there twice.
+        let from: u64 = 1
+        let lines: u64 = 0
+        for _ in 0..40 {
+            let text = go("read", "{\"path\":\"wide\",\"from\":$from}").text
+            assert text.len() < 51_000 && text.starts_with("$from\t$from and")
+            let n = std.text.count(text, " and a good deal more\n")
+            lines += n
+            from += n
+            if !text.contains("There is more") { break }
+        }
+        assert lines == 30_000
+        let huge = go("read", r#"{"path":"line"}"#)
+        assert huge.ok && huge.text.len() < 51_000 && huge.text.contains("Line 1 goes on") && huge.text.contains("from line 2.")
+        assert go("read", r#"{"path":"line","from":2}"#).text == "2\tlast\n"
+    }
+}
+
+test "an edit needs its place exactly once" {
+    provide { std.sys.Host, Open } {
+        let _ = go("write", r#"{"path":"a","content":"fn a() {\n    one()\n}\nfn b() {\n    one()\n}\naaa"}"#)
+        let twice = go("edit", r#"{"path":"a","old":"one()","new":"two()"}"#)
+        assert !twice.ok && twice.text.contains("2 times") && twice.text.contains("lines 2 and 5")
+        // Here it is not clear which two are meant.
+        assert go("edit", r#"{"path":"a","old":"aa","new":"b"}"#).text.contains("2 times")
+        let near = go("edit", r#"{"path":"a","old":"fn b() {\n\tone()","new":"x"}"#)
+        assert !near.ok && near.text.contains("at line 4") && near.text.contains("white space")
+        assert go("edit", r#"{"path":"a","old":"three()","new":"x"}"#).text.contains("not in a")
+        assert !go("edit", r#"{"path":"a","old":"","new":"x"}"#).ok && !go("edit", r#"{"path":"a","old":"\n","new":"\n"}"#).ok
+        assert go("read", r#"{"path":"a","from":7}"#).text == "7\taaa\n"
+        assert go("edit", r#"{"path":"a","old":"fn b() {\n    one()","new":"fn b() {\n    $1 \\1 & two()"}"#).text == "Changed a at line 4."
+        assert go("bash", r#"{"command":"cat a; echo ."}"#).text == "fn a() {\n    one()\n}\nfn b() {\n    $$1 \\1 & two()\n}\naaa."
+    }
+}
+
+test "an edit keeps line ends, the missing last one, and the right to run" {
+    provide { std.sys.Host, Open } {
+        assert go("bash", r#"{"command":"printf 'a\\r\\nb\\r\\nc' > w; printf 'a\\nb\\n' > u; chmod 755 w; ln -s w link"}"#).ok
+        assert go("edit", r#"{"path":"link","old":"a\nb","new":"a\nx\nb"}"#).ok && go("edit", r#"{"path":"w","old":"c","new":"c\nd"}"#).ok
+        assert go("bash", r#"{"command":"printf 'a\\r\\nx\\r\\nb\\r\\nc\\r\\nd' | cmp - w && test -x w && test -L link"}"#).ok
+        assert go("edit", r#"{"path":"u","old":"b\n","new":""}"#).ok && go("bash", r#"{"command":"printf 'a\\n' | cmp - u"}"#).ok
+    }
+}
+
+test "a write that is broken off leaves the file as it was" {
+    provide { std.sys.Host, Open } {
+        assert go("write", r#"{"path":"a","content":"the old text"}"#).ok && go("bash", r#"{"command":"touch half; mkdir d"}"#).ok
+        let w = go("write", r#"{"path":"a","content":"the new text"}"#)
+        assert !w.ok && w.text.contains("as it was") && !go("write", r#"{"path":"d","content":""}"#).ok
+        assert go("bash", r#"{"command":"cat a"}"#).text.contains("the old text")
+    }
+}
+
+test "a command shows both outputs, how it ended, and what is left out" {
+    provide { std.sys.Host, Open } {
+        assert go("bash", r#"{"command":"echo out; echo err >&2; exit 3"}"#) == hands.tools.Acted { ok: false, text: "out\n[Its error output:]\nerr\n[Exit code 3]" }
+        assert go("bash", r#"{"command":"true"}"#) == hands.tools.Acted { ok: true, text: "[It wrote nothing.]" }
+        assert go("bash", r#"{"command":"[[ a == a ]] && echo -n \"$0\""}"#).text == "/bin/bash"
+        assert go("bash", r#"{"command":"cat"}"#).ok
+        let long = go("bash", r#"{"command":"seq 1 50000"}"#)
+        assert long.ok && long.text.len() < 31_000 && long.text.starts_with("1\n2\n") && long.text.ends_with("50000") && long.text.contains("bytes are left out") && long.text.contains("grep")
+        let late = go("bash", r#"{"command":"echo begun; sleep 30","seconds":1}"#)
+        assert !late.ok && late.text.starts_with("begun\n[Ended after 1 seconds") && late.text.contains("`seconds`")
+        assert go("bash", r#"{"command":"kill -9 $$"}"#).text == "[Ended by signal 9]"
+    }
+}
+
+test "it stops when told to, and does nothing when the time is over" {
+    provide { std.sys.Host, Open } {
+        let asked: u64 = 0
+        let a = hands.tools.act(call("bash", r#"{"command":"sleep 30"}"#), 60, || -> bool { asked += 1; asked < 3 })?
+        assert a.stopped && !a.ok && asked == 3
+        assert !hands.tools.act(call("write", r#"{"path":"a","content":"x"}"#), 0, || -> bool { true })?.ok
+        assert !go("read", r#"{"path":"a"}"#).ok
+        assert hands.tools.act(call("bash", r#"{"command":"sleep 30"}"#), 1, || -> bool { true })?.text.contains("the whole job")
+    }
+}

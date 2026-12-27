@@ -1,0 +1,11 @@
+Package {
+    name: "hands_cli"
+    version: "0.1.0"
+    entry: "hands_cli.main"
+    // For poll().
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "hands", source: .Path { path: "../lib" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

@@ -1,0 +1,57 @@
+/// What was typed after the program's name.
+namespace hands_cli.wish
+
+@derive(Eq, Show)
+pub struct Wish {
+    pub at: str = ""
+    /// Which model, when the address has several.
+    pub model: str = ""
+    pub project: str = "."
+    pub kit: hands.Kit = .Four
+    pub check: str = ""
+    /// A file with more rules.
+    pub rules: str = ""
+    pub window: Option<u64> = .None
+    pub limits: hands.Limits = hands.Limits {}
+    /// The file that the conversation is kept in.
+    pub keep: str = ""
+    /// A file with the key for the server.
+    pub key: str = ""
+    /// More folders that may be read, for programs that lie elsewhere than those of the system.
+    pub tools: Vec<str> = []
+    pub around: bool = false
+}
+
+/// Nothing when it cannot be understood. Nothing is guessed, because what follows can change files.
+pub fn read(args: [str]) -> Option<Wish> {
+    let w = Wish {}
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--around" { w.around = true; i += 1; continue }
+        if i + 1 == args.len() || args[i + 1].is_empty() { return .None }
+        let v = args[i + 1].clone()
+        match args[i] {
+            "--at" => w.at = v
+            "--model" => w.model = v
+            "--project" => w.project = v
+            "--kit" => w.kit = match v { "four" => .Four, "shell" => .Shell, _ => return .None }
+            "--check" => w.check = v
+            "--rules" => w.rules = v
+            "--window" => w.window = .Some(number(v, 1 << 32)?)
+            "--minutes" => w.limits.ms = number(v, 10_080)? * 60_000
+            "--asks" => w.limits.asks = number(v, 1 << 32)?
+            "--tokens" => w.limits.tokens = .Some(number(v, 1 << 48)?)
+            "--keep" => w.keep = v
+            "--key" => w.key = v
+            "--tools" => w.tools.push(v)
+            _ => return .None
+        }
+        i += 2
+    }
+    if w.at.is_empty() { .None } else { .Some(w) }
+}
+
+fn number(text: str, most: u64) -> Option<u64> {
+    let n = try { std.num.parse_u64(text)? } catch { _ => 0 }
+    if n == 0 || n > most { .None } else { .Some(n) }
+}

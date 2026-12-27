@@ -1,0 +1,429 @@
+/// The model against servers that split, repeat, leave out, break off, refuse and lie. All but those of
+/// the last two tests are stand-ins without a network, so each does exactly the same every time.
+namespace hands.model_tests
+
+const AT: str = "http://127.0.0.1:8080"
+const KEY: str = "sk-heron-1234567890"
+
+fn place() -> hands.model.Place { hands.model.Place { at: AT.clone(), model: "osprey-30b", key: KEY.clone() } }
+
+fn bash() -> Vec<hands.Tool> { [hands.Tool { name: "bash", about: "Runs a command.", takes: r#"{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}"# }] }
+
+fn call(id: str, tool: str, args: str) -> hands.Call { hands.Call { id: id.clone(), tool: tool.clone(), args: args.clone() } }
+
+/// One piece of a stream, with this in its middle part.
+fn piece(delta: str, why: str = "") -> str {
+    let end = if why.is_empty() { "null" } else { "\"$why\"" }
+    "data: {\"id\":\"x\",\"choices\":[{\"index\":0,\"delta\":$delta,\"finish_reason\":$end}]}\n\n"
+}
+
+const DONE: str = "data: [DONE]\n\n"
+
+fn serve(status: u16, body: str) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.clear_requests()
+    http.ClientStubCtrl.on(.Post, .Url { url: "$AT/v1/chat/completions" }, status, body)
+}
+
+fn tell_of(path: str, body: str) needs { http.ClientStubCtrl } { http.ClientStubCtrl.on(.Get, .Url { url: "$AT$path" }, 200, body) }
+
+/// What it answers to `words`, and what was heard of it meanwhile. It is stopped at the call number `stop`.
+fn go(words: [hands.Word], tools: [hands.Tool], stop: u64 = 1_000_000) -> (std.Result<hands.Answer, hands.Trouble>, str) needs { hands.Model } {
+    let heard = ""
+    let n: u64 = 0
+    let got = try hands.Model.ask(words, tools, 500, { s: str => heard.push(s); n += 1; n < stop })
+    (got, heard)
+}
+
+/// The same for one question, with a server that answers this.
+fn said(body: str, chunk: u64 = 0) -> (std.Result<hands.Answer, hands.Trouble>, str) needs { hands.Model, http.ClientStubCtrl } {
+    serve(200, body)
+    http.ClientStubCtrl.set_chunk_size(chunk)
+    go([.You("Go on.")], bash())
+}
+
+/// The trouble that comes of this answer, and how often it was asked, or far more when a connection was left open.
+fn trouble(status: u16, body: str) -> (hands.Trouble, u64) needs { hands.Model, http.ClientStubCtrl } {
+    serve(status, body)
+    http.ClientStubCtrl.set_chunk_size(4_096)
+    let (got, _) = go([.You("Go on.")], bash())
+    let why = match got { .Ok(_) => hands.Trouble.Stopped, .Err(t) => t.clone() }
+    (why, http.ClientStubCtrl.request_count() + 1_000 * http.ClientStubCtrl.open_body_count())
+}
+
+test "what is sent is what every server takes, and a call that cannot be read does not spoil the rest" {
+    provide { std.tasks.PoolTasks, http.Client.Stub(.empty()), std.sys.Clock.Test, hands.Model.Http(place()) } {
+        serve(200, "${piece(r#"{"content":"Yes."}"#, "stop")}$DONE")
+        let words: Vec<hands.Word> = [
+            .Rules("Be brief.")
+            .You("Look.")
+            .Said { text: "", thought: "Hm.", calls: [call("a", "bash", r#"{"command":"ls"}"#), call("b", "bash", "{\"command\":\"l"), call("c", "bash", "[1]"), call("d", "bash", "")] }
+            .Result { id: "a", tool: "bash", text: "x\u{e9}" }
+        ]
+        assert go(words, bash()).0.is_ok()
+        let r = http.ClientStubCtrl.requests()
+        assert r.len() == 1 && r[0].url == "$AT/v1/chat/completions" && r[0].headers.get("authorization") == .Some("Bearer $KEY")
+        let .Json(body) = r[0].body else { assert false; return }
+        assert !body.contains(KEY) && !body.contains("developer") && !body.contains("reasoning_effort")
+        let v = std.json.Value.parse(body)?
+        assert v.get("model")?.as_str() == .Some("osprey-30b") && v.get("stream")?.as_bool() == .Some(true) && v.get("max_tokens")?.as_u64() == .Some(500)
+        assert v.get("stream_options")?.encode() == r#"{"include_usage":true}"#
+        assert v.get("tools")?.encode() == r#"[{"type":"function","function":{"name":"bash","description":"Runs a command.","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}}]"#
+        let m = v.get("messages")?
+        assert m.at(0)?.encode() == r#"{"role":"system","content":"Be brief."}"#
+        assert m.at(2)?.get("reasoning_content")?.as_str() == .Some("Hm.") && m.at(2)?.get("content")?.as_str() == .Some("")
+        let sent: Vec<str> = []
+        for i in 0..4 { sent.push(m.at(2)?.get("tool_calls")?.at(i)?.get("function")?.get("arguments")?.as_str() ?? "?") }
+        assert sent == [r#"{"command":"ls"}"#, "{}", "{}", "{}"]
+        assert m.at(3)?.get("role")?.as_str() == .Some("tool") && m.at(3)?.get("tool_call_id")?.as_str() == .Some("a")
+        // Without tools there is no word of them, because some servers refuse an empty list.
+        assert go([.You("Sum up.")], []).0.is_ok()
+        let .Json(bare) = http.ClientStubCtrl.requests()[1].body else { assert false; return }
+        assert !bare.contains("tools")
+    }
+}
+
+test "a stream may be split anywhere, also in the middle of a letter" {
+    provide { std.tasks.PoolTasks, http.Client.Stub(.empty()), std.sys.Clock.Test, hands.Model.Http(place()) } {
+        let body = ": hello\r\n\r\n${piece(r#"{"role":"assistant","content":null}"#)}${piece(r#"{"reasoning_content":"Füchse "}"#)}${piece(r#"{"reasoning":"🦊"}"#)}${piece(r#"{"content":"Grüße, "}"#)}${piece(r#"{"content":"🦉!"}"#)}${piece("{}", "stop")}data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":7}}\n\n$DONE"
+        for n in [1u64, 2, 3, 5, 7, 64, 0] {
+            let (got, heard) = said(body, n)
+            assert got == .Ok(hands.Answer { text: "Grüße, 🦉!", thought: "Füchse 🦊", read: .Some(12), wrote: .Some(7) }) && heard == "Grüße, 🦉!"
+        }
+    }
+}
+
+test "calls come in pieces, and are told apart whatever the server leaves out" {
+    provide { std.tasks.PoolTasks, http.Client.Stub(.empty()), std.sys.Clock.Test, hands.Model.Http(place()) } {
+        let args = [r#"{"command":"ls"}"#, r#"{"command":"pwd"}"#]
+        let two = [call("a1", "bash", args[0]), call("b2", "bash", args[1])]
+        // As it should be.
+        let good = "${piece(r#"{"tool_calls":[{"index":0,"id":"a1","type":"function","function":{"name":"bash","arguments":""}}]}"#)}${piece(r#"{"tool_calls":[{"index":0,"function":{"arguments":"{\"comm"}}]}"#)}${piece(r#"{"tool_calls":[{"index":1,"id":"b2","function":{"name":"bash","arguments":"{\"command\":"}}]}"#)}${piece(r#"{"tool_calls":[{"index":0,"function":{"arguments":"and\":\"ls\"}"}},{"index":1,"function":{"arguments":"\"pwd\"}"}}]}"#)}${piece("{}", "tool_calls")}$DONE"
+        assert said(good, 1).0 is .Ok(a) && a.calls == two && !a.cut
+        // Every one has the number 0.
+        let same = "${piece(r#"{"tool_calls":[{"index":0,"id":"a1","function":{"name":"bash","arguments":"{\"command\":\"ls\"}"}}]}"#)}${piece(r#"{"tool_calls":[{"index":0,"id":"b2","function":{"name":"bash","arguments":"{\"command\":"}}]}"#)}${piece(r#"{"tool_calls":[{"index":0,"function":{"arguments":"\"pwd\"}"}}]}"#, "tool_calls")}"
+        assert said(same).0 is .Ok(a) && a.calls == two
+        // None has a number, and one has its arguments as an object.
+        let none = "${piece(r#"{"tool_calls":[{"id":"a1","function":{"name":"bash","arguments":{"command":"ls"}}},{"id":"b2","function":{"name":"bash","arguments":""}}]}"#)}${piece(r#"{"tool_calls":[{"function":{"arguments":"{\"command\":\"pwd\"}"}}]}"#, "stop")}"
+        assert said(none).0 is .Ok(a) && a.calls == two
+        // A new id for every piece, and the name every time.
+        let new = "${piece(r#"{"tool_calls":[{"index":0,"id":"a1","function":{"name":"bash","arguments":"{\"command\":"}}]}"#)}${piece(r#"{"tool_calls":[{"index":0,"id":"a9","function":{"arguments":"\"ls\"}"}}]}"#, "stop")}"
+        assert said(new).0 is .Ok(a) && a.calls == [two[0].clone()]
+        let twice = "${piece(r#"{"tool_calls":[{"index":0,"id":"a1","function":{"name":"bash","arguments":"{\"command\":"}}]}"#)}${piece(r#"{"tool_calls":[{"index":0,"id":"a1","function":{"name":"bash","arguments":"\"ls\"}"}}]}"#, "stop")}"
+        assert said(twice).0 is .Ok(a) && a.calls == [two[0].clone()]
+        // What is no JSON comes as it is.
+        assert said(piece(r#"{"tool_calls":[{"index":0,"id":"a1","function":{"name":"bash","arguments":"ls -l"}}]}"#, "stop")).0 is .Ok(a) && a.calls == [call("a1", "bash", "ls -l")]
+        // One that was cut off comes with the word that it was.
+        assert said(piece(r#"{"tool_calls":[{"index":0,"id":"a","function":{"name":"bash","arguments":"{\"comm"}}]}"#, "length")).0 is .Ok(a) && a.cut && a.calls == [call("a", "bash", "{\"comm")]
+    }
+}
+
+test "every call has an id of its own, also among those from before" {
+    provide { std.tasks.PoolTasks, http.Client.Stub(.empty()), std.sys.Clock.Test, hands.Model.Http(place()) } {
+        serve(200, piece(r#"{"tool_calls":[{"index":0,"function":{"name":"bash","arguments":"{}"}},{"index":1,"id":"x","function":{"name":"bash","arguments":"{}"}},{"index":2,"id":"x","function":{"name":"bash","arguments":"{}"}},{"index":3,"id":"old","function":{"name":"bash","arguments":"{}"}}]}"#, "tool_calls"))
+        let before: Vec<hands.Word> = [.Said { text: "", thought: "", calls: [call("old", "bash", "{}"), call("call00001", "bash", "{}")] }]
+        let (got, _) = go(before, bash())
+        assert got is .Ok(a) && [c.id.clone() for c in a.calls] == ["call00002", "x", "call00003", "call00004"]
+    }
+}
+
+test "a reply that is no stream is understood too" {
+    provide { std.tasks.PoolTasks, http.Client.Stub(.empty()), std.sys.Clock.Test, hands.Model.Http(place()) } {
+        let body = r#" {"choices":[{"message":{"role":"assistant","content":"Hé","reasoning":"Hm.","reasoning_content":"Hm.","tool_calls":[{"id":"a1","function":{"name":"bash","arguments":"{}"}},{"function":{"name":"bash","arguments":"{\"command\":\"ls\"}"}}]}}],"usage":{"prompt_tokens":3,"completion_tokens":null}}"#
+        for n in [1u64, 0] {
+            let (got, heard) = said(body, n)
+            assert got == .Ok(hands.Answer { text: "Hé", thought: "Hm.", calls: [call("a1", "bash", "{}"), call("call00001", "bash", r#"{"command":"ls"}"#)], read: .Some(3) }) && heard == "Hé"
+        }
+        assert said(r#"{"choices":[{"finish_reason":"length","message":{"content":"Hal"}}]}"#).0 is .Ok(a) && a.cut
+        for bad in ["{}", r#"{"choices":[]}"#, r#"{"choices":[{"message":null}]}"#] { assert trouble(200, bad) == (.Odd, 1) }
+        for broken in ["{", "<html>", ""] { assert trouble(200, broken) == (.Odd, 7) }
+    }
+}
+
+test "a call written into the text counts, but not from a thought, beside a real one, or when it was cut off" {
+    provide { std.tasks.PoolTasks, http.Client.Stub(.empty()), std.sys.Clock.Test, hands.Model.Http(place()) } {
+        let one = r#"<tool_call>\n{\"name\": \"bash\", \"arguments\": {\"command\": \"ls\"}}\n</tool_call>"#
+        let ls = r#"{"command":"ls"}"#
+        for n in [1u64, 0] {
+            let (got, heard) = said("${piece("{\"content\":\"I look <to\"}")}${piece("{\"content\":\"ol> $one now $one\"}")}${piece("{\"content\":\".\"}", "stop")}", n)
+            assert got is .Ok(a) && a.text == "I look <tool>  now ." && a.calls == [call("call00001", "bash", ls), call("call00002", "bash", ls)] && heard == a.text
+        }
+        // The last one may lack its end.
+        assert said(piece(r#"{"content":"<tool_call>{\"name\":\"bash\"}"}"#, "stop")).0 is .Ok(a) && a.text.is_empty() && a.calls == [call("call00001", "bash", "{}")]
+        assert said(piece("{\"reasoning_content\":\"$one\"}", "stop")).0 is .Ok(a) && a.calls.is_empty() && a.thought.contains("<tool_call>")
+        for t in ["<think> $one", "<think> $one </think> No.", "$one </think>\\n\\nNo."] { assert said(piece("{\"content\":\"$t\"}", "stop")).0 is .Ok(a) && a.calls.is_empty() && "${a.thought}${a.text}".contains("<tool_call>") }
+        assert said(piece("{\"content\":\"<think> $one </think>$one\"}", "stop")).0 is .Ok(a) && a.calls.len() == 1
+        let (cut, heard) = said(piece("{\"content\":\"$one\"}", "length"))
+        assert cut is .Ok(a) && a.cut && a.calls.is_empty() && a.text.contains("<tool_call>") && heard == a.text
+        assert said(piece("{\"content\":\"$one\",\"tool_calls\":[{\"index\":0,\"id\":\"a\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]}", "stop")).0 is .Ok(a) && a.calls == [call("a", "read", "{}")] && a.text.contains("<tool_call>")
+        // What is no call stays where it is.
+        for t in ["<tool_call>ls</tool_call>", "a <tool_ca"] {
+            let (got, heard) = said(piece("{\"content\":\"$t\"}", "stop"))
+            assert got is .Ok(a) && a.calls.is_empty() && a.text == t.replace("\\", "") && heard == a.text
+        }
+        // One that was spoilt goes on as a call, so that the model hears of it.
+        for t in [r#"{\"name\":\"bash\",\"arguments\":[1]}"#, r#"{\"arguments\":{}}"#, r#"{\"name\":\"bash\",\"arguments\":{\"command\":\"echo \"a\"\"}}"#] {
+            assert said(piece("{\"content\":\"<tool_call>$t</tool_call>\"}", "stop")).0 is .Ok(a) && a.calls.len() == 1 && hands.tools.real(a.calls[0]) is .Err(_)
+        }
+        let coder = r#"<tool_call>\n<function=write>\n<parameter=path>\na\n</parameter>\n<parameter=content>\nx\n\n</parameter>\n</function>\n</tool_call>"#
+        assert said(piece("{\"content\":\"$coder\"}", "stop")).0 is .Ok(a) && a.calls == [call("call00001", "write", r#"{"path":"a","content":"x\n"}"#)]
+        // A thought that the server left in the text is no answer.
+        for t in [r#"<think>\nHm.\n</think>\n\n"#, r#"Hm.\n</think>\n\n"#, "<think>Hm."] { assert said(piece("{\"content\":\"$t\"}", "stop")).0 is .Ok(a) && a.text.trim().is_empty() && a.thought.contains("Hm.") }
+        assert said(piece("{\"content\":\"$one Mended </think> there.\"}", "stop")).0 is .Ok(a) && a.calls.len() == 1
+        // One inside a call is part of the work.
+        let edit = r#"<tool_call>{\"name\":\"edit\",\"arguments\":{\"path\":\"a\",\"old\":\"</think>\",\"new\":\"\"}}</tool_call>"#
+        for t in [edit, "<think>Hm.</think>\\n$edit", "Hm.\\n</think>\\n$edit"] { assert said(piece("{\"content\":\"$t\"}", "stop")).0 is .Ok(a) && a.calls.len() == 1 && a.calls[0].args.contains("</think>") && !a.text.contains("Hm.") }
+        assert said(piece(r#"{"content":"Write:\n```\n</think>\n```"}"#, "stop")).0 is .Ok(a) && a.text.starts_with("Write:")
+        // Nobody hears the thought, however it is cut.
+        for n in [0u64, 1, 7] { assert said("${piece(r#"{"content":"<thi"}"#)}${piece(r#"{"content":"nk>Hm. é</think>\n\nIt "}"#)}${piece(r#"{"content":"flies."}"#, "stop")}", n).1.trim() == "It flies." }
+        assert said(piece(r#"{"content":"It drops </think> now."}"#, "stop")).0 is .Ok(a) && a.text == "It drops </think> now."
+    }
+    // Where no tools were given, nothing can be called.
+    provide { std.tasks.PoolTasks, http.Client.Stub(.empty()), std.sys.Clock.Test, hands.Model.Http(place()) } {
+        serve(200, piece(r#"{"content":"<tool_call>{\"name\":\"bash\"}</tool_call>"}"#, "stop"))
+        assert go([.You("Sum up.")], []).0 is .Ok(a) && a.calls.is_empty()
+    }
+}
+
+test "each refusal has its meaning, and only a passing one is tried again" {
+    provide { std.tasks.PoolTasks, http.Client.Stub(.empty()), std.sys.Clock.Test, hands.Model.Http(place()) } {
+        assert trouble(401, "") == (.Key, 1) && trouble(403, "") == (.Key, 1) && trouble(404, "") == (.NoModel, 1)
+        for long in [r#"{"error":{"code":400,"message":"the request exceeds the available context size. try increasing it","type":"exceed_context_size_error"}}"#, r#"{"object":"error","message":"This model's maximum context length is 4096 tokens."}"#, r#"{"error":{"message":"No.","code":"context_length_exceeded"}}"#, r#"{"error":"Prompt is TOO LONG"}"#, r#"{"detail":"over the context window"}"#] { assert trouble(400, long) == (.Full, 1) }
+        assert trouble(413, "") == (.Full, 1)
+        assert trouble(502, r#"{"error":"The conversation may be too long for the model."}"#) == (.Full, 1)
+        assert trouble(504, r#"{"error":"The model took too long."}"#) == (.Busy, 7)
+        for n in [429u16, 502, 503] { assert trouble(n, "{}") == (.Busy, 7) }
+        assert trouble(500, r#"{"error":{"message":"It broke."}}"#) == (.Refused { status: 500, why: "It broke." }, 1)
+        assert trouble(400, r#"{"object":"error","message":"No such role."}"#) == (.Refused { status: 400, why: "No such role." }, 1)
+        assert trouble(422, "plain") == (.Refused { status: 422, why: "plain" }, 1)
+        // The same inside a stream that began well.
+        assert trouble(200, "data: {\"error\":{\"code\":400,\"message\":\"exceeds the available context size\"}}\n\n") == (.Full, 1)
+        assert trouble(200, "data: {\"error\":{\"code\":503,\"message\":\"Loading model\"}}\n\n") == (.Busy, 7)
+        assert trouble(200, r#"{"error":"It broke."}"#) == (.Refused { status: 500, why: "It broke." }, 1)
+    }
+}
+
+test "a reason is made safe to show, and never has the key in it" {
+    provide { std.tasks.PoolTasks, http.Client.Stub(.empty()), std.sys.Clock.Test, hands.Model.Http(place()) } {
+        let (t, _) = trouble(400, "{\"error\":{\"message\":\"\\u001b[31mBad\\u202e $KEY ${std.text.join([KEY.clone() for _ in 0..40], "é")}\"}}")
+        assert t is .Refused { why, .. } && why.starts_with("[31mBad ... ") && !why.contains("heron") && why.len() <= 600
+        let n: u64 = 0
+        if t is .Refused { why, .. } { for _ in why.chars() { n += 1 } }
+        assert n <= 300
+        assert trouble(500, KEY.replace("heron", "her\u{200b}on")).0 == .Refused { status: 500, why: "..." }
+        assert trouble(500, "Bearer $KEY").0 == .Refused { status: 500, why: "Bearer ..." }
+    }
+}
+
+test "it never follows to another address" {
+    provide { std.tasks.PoolTasks, http.Client.Stub(.empty()), std.sys.Clock.Test, hands.Model.Http(place()) } {
+        let h = http.ClientHeaders.new()
+        h.set("Location", "http://127.0.0.1:9999/v1/chat/completions")?
+        http.ClientStubCtrl.add_route(http.StubRoute.any(.Any, .Ok { status: 307, headers: h }))
+        assert go([.You("Go on.")], bash()).0 is .Err(.Refused { status: 307, .. })
+        assert hands.Model.window() is .None
+        assert (try hands.model.find(AT, "", KEY)) is .Err(.Refused { status: 307, .. })
+        for r in http.ClientStubCtrl.requests() { assert r.url.starts_with("$AT/") }
+    }
+    for at in ["http://example.com:80", "http://127.0.0.1.example.com:80", "https://127.0.0.1:80", "http://127.0.0.1:80@example.com", "http://127.0.0.1:0", "http://127.0.0.1:99999", "http://127.0.0.1:080", "http://127.0.0.1:80/x", "http://localhost:80", ""] {
+        provide { std.tasks.PoolTasks, http.Client.Stub(.empty()), std.sys.Clock.Test, hands.Model.Http(hands.model.Place { at: at.clone(), model: "osprey-30b" }) } {
+            assert go([.You("Go on.")], []).0 is .Err(.Elsewhere) && hands.Model.window() is .None && (try hands.model.find(at, "", "")) is .Err(.Elsewhere)
+            assert http.ClientStubCtrl.request_count() == 0
+        }
+    }
+    provide { std.tasks.PoolTasks, http.Client.Stub(.empty()), std.sys.Clock.Test, hands.Model.Http(hands.model.Place { at: AT.clone(), model: "m", key: "a\r\nX: y" }) } {
+        assert go([.You("Go on.")], []).0 is .Err(.Key) && http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "it waits longer every time, goes on when the server is there, and gives up in the end" {
+    provide { std.tasks.PoolTasks, http.Client.Stub(.empty()), std.sys.Clock.Test, hands.Model.Http(place()) } {
+        serve(503, "{}")
+        let calls: u64 = 0
+        let got = try hands.Model.ask([.You("Go on.")], bash(), 500, { s: str =>
+            calls += 1
+            // During the second pause, after one second and a half.
+            if std.sys.Clock.Test.reading() == 1_500_000_000 { serve(200, piece(r#"{"content":"Here."}"#, "stop")) }
+            true
+        })
+        assert got is .Ok(a) && a.text == "Here." && http.ClientStubCtrl.request_count() == 1 && std.sys.Clock.Test.reading() == 3_000_000_000
+        // At least five times in each of the three seconds.
+        assert calls >= 15
+        std.sys.Clock.Test.reset()
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        http.ClientStubCtrl.on_error(.Post, .Any, .Connect { detail: "refused" })
+        assert go([.You("Go on.")], bash()).0 is .Err(.Silent) && http.ClientStubCtrl.request_count() == 7 && std.sys.Clock.Test.reading() == 60_000_000_000
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        http.ClientStubCtrl.on_error(.Post, .Any, .Timeout { phase: .Header })
+        assert go([.You("Go on.")], bash()).0 is .Err(.Slow) && http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "a stream that breaks off is asked for again only when nothing of it was heard" {
+    provide { std.tasks.PoolTasks, http.Client.Stub(.empty()), std.sys.Clock.Test, hands.Model.Http(place()) } {
+        assert trouble(200, piece(r#"{"reasoning_content":"Hm"}"#)) == (.Odd, 7)
+        assert trouble(200, piece(r#"{"tool_calls":[{"index":0,"id":"a","function":{"name":"bash","arguments":"{}"}}]}"#)) == (.Odd, 7)
+        assert trouble(200, piece(r#"{"content":"He"}"#)) == (.Odd, 1)
+        assert trouble(200, "${piece(r#"{"content":"He"}"#)}${": still here\n\n".repeat(400)}data: {\"error\":{\"code\":503,\"message\":\"Busy\"}}\n\n") == (.Busy, 1)
+        // It said why it stopped, so nothing is missing.
+        assert said(piece(r#"{"content":"He"}"#, "stop")).0 is .Ok(a) && a.text == "He"
+        assert said("${piece(r#"{"content":"He"}"#)}$DONE").0.is_ok()
+        assert said(piece(r#"{"content":"He"}"#, "stop").trim()).0.is_ok()
+    }
+    provide { std.tasks.PoolTasks, http.Client.Stub(.empty()), std.sys.Clock.Test, hands.Model.Http(place()) } {
+        http.ClientStubCtrl.add_route(http.StubRoute.any(.Any, .BodyErr { prefix: std.bytes.of_str(piece(r#"{"content":"He"}"#)), kind: .Transport { detail: "reset" } }))
+        assert go([.You("Go on.")], bash()).0 is .Err(.Odd) && http.ClientStubCtrl.request_count() == 1 && http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "it stops before it asks, between two pieces, and between two tries" {
+    provide { std.tasks.PoolTasks, http.Client.Stub(.empty()), std.sys.Clock.Test, hands.Model.Http(place()) } {
+        serve(200, "${piece(r#"{"content":"One "}"#)}${piece(r#"{"content":"two"}"#, "stop")}")
+        assert go([.You("Go on.")], bash(), 1).0 is .Err(.Stopped) && http.ClientStubCtrl.request_count() == 0
+        http.ClientStubCtrl.set_chunk_size(1)
+        let (got, heard) = (go([.You("Go on.")], bash(), 130))
+        assert got is .Err(.Stopped) && heard == "One " && http.ClientStubCtrl.open_body_count() == 0
+        serve(503, "{}")
+        http.ClientStubCtrl.clear_requests()
+        assert go([.You("Go on.")], bash(), 12).0 is .Err(.Stopped) && http.ClientStubCtrl.request_count() == 1 && std.sys.Clock.Test.reading() < 1_000_000_000
+    }
+}
+
+test "nothing that comes can be without end" {
+    provide { std.tasks.PoolTasks, http.Client.Stub(.empty()), std.sys.Clock.Test, hands.Model.Http(place()) } {
+        let big = "x"
+        while big.len() < 900_000 { big = "$big$big" }
+        // One line, all the text, a reply that is no stream, and the number of calls.
+        assert trouble(200, "data: $big$big") == (.Odd, 1)
+        let much = "${piece("{\"reasoning_content\":\"${big[..900_000]}\"}")}"
+        assert trouble(200, "$much$much$much$much$much$much$much$much$much$much") == (.Odd, 1)
+        let long = "{\"a\":\"$big$big$big$big$big$big$big$big$big$big\"}"
+        assert trouble(200, long) == (.Odd, 1)
+        let many = ""
+        for i in 0..65 { many.push(piece("{\"tool_calls\":[{\"index\":$i,\"id\":\"i$i\",\"function\":{\"name\":\"bash\",\"arguments\":\"{}\"}}]}")) }
+        assert trouble(200, many) == (.Odd, 1)
+        assert said("${piece("{}", "stop")}data: {\"usage\":{\"prompt_tokens\":18446744073709551615,\"completion_tokens\":-4}}\n\n").0 is .Ok(a) && a.read == .Some(18_446_744_073_709_551_615) && a.wrote is .None
+        let deep = ""
+        for _ in 0..100_000 { deep.push("[") }
+        assert trouble(200, "data: $deep\n\n").0 == .Odd && trouble(500, deep).0 is .Refused { .. }
+    }
+}
+
+/// How much the model holds, by what is said at these three.
+fn held(models: str, props: str = "", ps: str = "") -> u64 needs { http.Client, http.ClientStubCtrl } {
+    http.ClientStubCtrl.clear_routes()
+    tell_of("/v1/models", models)
+    if !props.is_empty() { tell_of("/props", props) }
+    if !ps.is_empty() { tell_of("/api/ps", ps) }
+    hands.model.room(place()) ?? 0
+}
+
+test "how much the model holds is found where each server keeps it, and what it was trained with does not count" {
+    provide { std.tasks.PoolTasks, http.Client.Stub(.empty()), std.sys.Clock.Test, hands.Model.Http(place()) } {
+        assert held(r#"{"data":[{"id":"kestrel","max_model_len":1111},{"id":"osprey-30b","meta":{"n_ctx_train":262144,"n_ctx":32768}}]}"#) == 32_768
+        for name in ["max_model_len", "context_length", "max_context_length", "context_window"] { assert held("{\"data\":[{\"id\":\"osprey-30b\",\"$name\":40960}]}") == 40_960 }
+        let only = r#"{"data":[{"id":"osprey-30b","meta":{"n_ctx_train":262144}}]}"#
+        assert held(only) == 0
+        assert held(only, r#"{"default_generation_settings":{"n_ctx":16384}}"#) == 16_384
+        assert held(only, "", r#"{"models":[{"name":"kestrel:latest","context_length":2048},{"name":"osprey-30b:latest","context_length":8192}]}"#) == 8_192
+        // Another model's window is not this one's.
+        assert held(r#"{"data":[{"id":"kestrel","max_model_len":4096}]}"#, "", r#"{"models":[{"name":"kestrel","context_length":2048}]}"#) == 0
+        assert held(r#"{"data":[{"id":"osprey-30b","max_model_len":18446744073709551615}]}"#) == 4_000_000 && held(r#"{"data":[{"id":"osprey-30b","max_model_len":5}]}"#) == 1_024
+        for bad in [r#"{"data":[{"id":"osprey-30b","max_model_len":0}]}"#, r#"{"data":[{"id":"osprey-30b","max_model_len":-1}]}"#, r#"{"data":[{"id":"osprey-30b","max_model_len":"many"}]}"#, "[]", "nonsense"] { assert held(bad) == 0 }
+        assert hands.Model.window() is .None
+        tell_of("/props", r#"{"default_generation_settings":{"n_ctx":16384}}"#)
+        assert hands.Model.window() == .Some(16_384)
+    }
+}
+
+test "it finds the model that is wanted, or the only one" {
+    provide { http.Client.Stub(.empty()) } {
+        tell_of("/v1/models", r#"{"data":[{"id":"osprey-30b"}]}"#)
+        for at in [" $AT/v1/ ", "$AT/", AT] { assert (try hands.model.find(at, "", KEY)) == .Ok(place()) }
+        assert (try hands.model.find(AT, "heron", "")) is .Err(.NoModel)
+        assert http.ClientStubCtrl.requests()[0].headers.get("authorization") == .Some("Bearer $KEY") && http.ClientStubCtrl.requests()[3].headers.get("authorization") is .None
+        http.ClientStubCtrl.clear_routes()
+        tell_of("/v1/models", r#"{"data":[{"id":"osprey-30b"},{"id":"heron"}]}"#)
+        assert (try hands.model.find(AT, "", "")) is .Err(.NoModel) && (try hands.model.find(AT, "heron", "")) is .Ok(p) && p.model == "heron"
+        for (body, want) in [("{\"data\":[]}", hands.Trouble.NoModel), ("{\"data\":[{}]}", hands.Trouble.NoModel), ("{}", hands.Trouble.Odd), ("<html>", hands.Trouble.Odd)] {
+            http.ClientStubCtrl.clear_routes()
+            tell_of("/v1/models", body)
+            assert (try hands.model.find(AT, "", "")) == .Err(want.clone())
+        }
+        for (kind, want) in [(http.RequestError.Connect { detail: "" }, hands.Trouble.Silent), (http.RequestError.Timeout { phase: .Header }, hands.Trouble.Slow)] {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_error(.Get, .Any, kind.clone())
+            assert (try hands.model.find(AT, "", "")) == .Err(want.clone())
+        }
+    }
+}
+
+/// Takes one question on a real connection, answers with `text`, and then says nothing more. Whether the other side
+/// hung up by itself.
+fn stall(listener: std.os.Fd, text: str) -> bool needs { std.sys.Net } {
+    let fd = try { std.sys.Net.accept(listener)? } catch { _ => return false }
+    defer std.sys.Net.close_quiet(move fd)
+    let got = std.bytes.Bytes.new()
+    let answered = false
+    loop {
+        if (try { std.sys.Net.recv_upto(fd, mut got, 4_096)? } catch { _ => 0 }) == 0 { return answered }
+        if !answered && std.text.from_utf8_lossy(got.view_of()).contains("Go on.") { answered = true; std.sys.Net.send(fd, std.bytes.of_str(text).view_of()) ?? () }
+    }
+}
+
+const HEAD: str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+
+struct Silence {
+    got: std.Result<hands.Answer, hands.Trouble>
+    heard: str
+    /// How often it was asked whether to go on since it last heard something.
+    looks: u64
+    ms: u64
+    /// It closed the connection.
+    left: bool
+}
+
+/// What comes of a server that says `text` and then nothing, when the clock goes on by `step` milliseconds at each look.
+fn silence(text: str, stop: u64, step: i64) -> Silence needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = http.listen_on(http.LOOPBACK, 0)?
+    defer std.sys.Net.close_quiet(move listener)
+    let place = hands.model.Place { at: "http://127.0.0.1:${std.sys.Net.local_port(listener)?}", model: "osprey-30b" }
+    let since = std.sys.Clock.now()
+    let heard = ""
+    let looks: u64 = 0
+    let (got, left) = scope {
+        let server = fork { stall(listener, text) }
+        let got = provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+            provide { std.sys.Clock.Test } {
+                std.sys.Clock.Test.set_step(std.time.millis(step))
+                try hands.model.answer(place, [.You("Go on.")], bash(), 500, { s: str => heard.push(s); looks = if s.is_empty() { looks + 1 } else { 0 }; looks < stop })
+            }
+        }
+        (got, std.tasks.Task.join_ok(move server))
+    }
+    Silence { got, heard, looks, ms: (std.sys.Clock.now() - since) / 1_000_000, left }
+}
+
+test "it stops at once while a real server says nothing, and hangs up" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.DnsLookup, std.tasks.PoolTasks } {
+        // Before the first word, and after it.
+        let a = silence("", 4, 0)?
+        assert a.got is .Err(.Stopped) && a.ms < 10_000 && a.left
+        let b = silence("$HEAD${piece(r#"{"content":"One "}"#)}", 30, 0)?
+        assert b.got is .Err(.Stopped) && b.heard == "One " && b.ms < 20_000 && b.left
+    }
+}
+
+test "it waits ten minutes for the first word, five for the next, and not for what comes after the last" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.DnsLookup, std.tasks.PoolTasks } {
+        // It is asked once before the start, and not when the time is over.
+        let a = silence("", 1_000, 30_000)?
+        assert a.got is .Err(.Slow) && a.looks == 20 && a.left
+        let b = silence("$HEAD${piece(r#"{"content":"One "}"#)}", 1_000, 30_000)?
+        assert b.got is .Err(.Slow) && b.heard == "One " && b.looks == 9 && b.left
+        let c = silence("$HEAD${piece(r#"{"content":"One "}"#, "stop")}", 1_000, 30_000)?
+        assert c.got is .Ok(x) && x.text == "One " && c.looks == 0 && c.left
+    }
+}

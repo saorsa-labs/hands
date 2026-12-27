@@ -1,0 +1,51 @@
+/// The conversation in a file, so that a later job can go on from it. It holds what the model read, which can be private.
+namespace hands_cli.kept
+
+const FORMAT: str = "hands-conversation/1"
+const MOST_BYTES: u64 = 64 << 20
+
+/// Why it cannot be read or kept.
+@derive(Eq, Show)
+pub struct Unkept { pub why: str }
+
+@derive(std.Json)
+struct Book { format: str, words: Vec<hands.Word> }
+
+/// Without the rules: each job brings its own.
+pub fn text(words: [hands.Word]) -> str { std.json.encode(Book { format: FORMAT.clone(), words: [w.clone() for w in words if !(w is .Rules(_))] }) }
+
+/// Nothing when it is no such conversation.
+pub fn words(text: str) -> Option<Vec<hands.Word>> {
+    let book = try { std.json.decode<Book>(text)? } catch { _ => return .None }
+    if book.format == FORMAT { .Some(book.words.clone()) } else { .None }
+}
+
+/// Empty when there is no such file yet.
+pub fn load(path: str) -> Vec<hands.Word> needs { std.sys.Fs } fails { Unkept } {
+    if !(std.sys.Fs.exists(path) ?? true) { return [] }
+    let all = try { std.sys.Fs.read_regular_bounded_nofollow(path, MOST_BYTES)?.to_str()? } catch { _ => fail Unkept { why: "The conversation in $path could not be read." } }
+    words(all) ?? fail Unkept { why: "There is something else than a conversation in $path." }
+}
+
+/// Whole or not at all, and only for you to read.
+pub fn save(path: str, words: [hands.Word]) needs { std.sys.Fs } fails { Unkept } {
+    try {
+        let f = std.sys.AtomicFile.create(path, 0o600)?
+        if (try std.sys.AtomicFile.write_all(f, std.bytes.of_str(text(words)))) is .Err(e) { std.sys.AtomicFile.abort(move f); fail e }
+        std.sys.AtomicFile.commit_durable(move f, .Ordered)?
+    } catch { _ => fail Unkept { why: "The conversation could not be kept in $path." } }
+}
+
+/// The real place of `path` when it lies outside the project. There the model cannot write, so what is read from it is
+/// yours. Folders are compared as the disk knows them, because one folder can have several names.
+pub fn outside(path: str, project: str) -> str needs { std.sys.Fs } fails { Unkept } {
+    let no = "$path has to be a file outside the project."
+    let name = std.path.file_name(path) ?? ""
+    if name.is_empty() || name == "." || name == ".." { fail Unkept { why: no } }
+    let up = std.path.parent(path) ?? "/"
+    let dir = std.sys.Fs.resolve(if up.is_empty() { "." } else { up }) ?? ""
+    if !hands.fence.folder(dir) { fail Unkept { why: "There is no folder for $path." } }
+    let .Some(inner) = hands.fence.id(project) else { fail Unkept { why: no } }
+    if hands.fence.chain(dir).contains(inner) { fail Unkept { why: no } }
+    std.path.join(dir, name)
+}

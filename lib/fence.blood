@@ -1,0 +1,475 @@
+/// The fence on macOS and Linux: a program reads the system, the tool folders and the project, writes to the project and to
+/// a folder of its own, and reaches no network. When it has ended, so has everything that it started.
+namespace hands.fence
+
+/// Where a job works. `ground` makes one and checks it.
+@derive(Eq, Show)
+pub struct Ground {
+    pub project: str
+    /// A folder for this job alone. Programs find their home and their temporary files there.
+    pub own: str
+    /// More folders that may be read. Programs are looked for in those that end in `/bin`.
+    pub tools: Vec<str> = []
+    /// The caller has fenced in this whole program already.
+    pub around: bool = false
+    /// Folders in the project where git keeps its things.
+    pub gits: Vec<str> = []
+}
+
+/// Folders and files in a home that hold sign-ins or keys, or that hold everything an app knows.
+const SECRETS: [str; 28] = [
+    ".ssh", ".gnupg", ".aws", ".azure", ".x0x", ".docker", ".kube", ".password-store", ".mozilla", ".gemini",
+    ".claude/.credentials.json", ".codex/auth.json", ".grok/auth.json", ".cargo/credentials.toml",
+    ".config/gcloud", ".config/gh", ".config/x0x-symphony", ".config/google-chrome", ".local/share/keyrings", ".local/share/x0x",
+    "Library/Keychains", "Library/Application Support", "Library/Cookies", "Library/Messages", "Library/Mail",
+    "Library/Safari", "Library/Containers", "Library/Group Containers",
+]
+/// What lies directly in these is a whole home, a whole disk or a part of the system.
+const BROAD: [str; 4] = ["/Users", "/home", "/Volumes", "/private"]
+/// Parts of a git folder that can make git run a command later, when nobody is fenced in.
+const GIT: [str; 7] = ["hooks", "config", "config.worktree", "commondir", "info", "modules", "worktrees"]
+
+/// Apple's tools without Xcode. With them the programs in `/usr/bin` that only stand for others work in a fence too.
+const TOOLS: str = "/Library/Developer/CommandLineTools"
+const PERL: str = "/usr/bin/perl"
+const BWRAP: str = "/usr/bin/bwrap"
+const SANDBOX_EXEC: str = "/usr/bin/sandbox-exec"
+
+fn no(why: str) -> hands.Unfenced { hands.Unfenced { why: why.clone() } }
+
+/// Checks the folders of a job. `own` is there already, and only you can open it. Links are followed first, so that none can hide where a folder is.
+pub fn ground(project: str, own: str, home: str, move tools: Vec<str>, around: bool) -> Ground needs { std.sys.Fs } fails { hands.Unfenced } {
+    let mac = std.os.target() is .MacOs
+    if !mac && !(std.os.target() is .Linux) { fail no("There is no fence for this system.") }
+    if !around {
+        let wanted: Vec<str> = if mac { [SANDBOX_EXEC, PERL] } else { [BWRAP] }
+        for p in wanted { if !(std.sys.Fs.exists(p) ?? false) { fail no("$p is not here, and nothing can be fenced in without it.") } }
+    }
+    let place = checked(project, home, false)?
+    if !folder(place) { fail no("$project is not a folder.") }
+    let mine = private(own, home)?
+    if chain(place).contains(chain(mine)[0]) || chain(mine).contains(chain(place)[0]) { fail no("$own and $project lie in one another.") }
+    let more: Vec<str> = []
+    for t in tools { more.push(checked(t, home, false)?) }
+    if mac && !folder("$TOOLS/usr/bin") {
+        for x in ["/private/var/db/xcode_select_link", "/Applications/Xcode.app/Contents/Developer"] {
+            let dev = std.sys.Fs.resolve(x) ?? ""
+            if !folder("$dev/usr/bin") { continue }
+            for d in [dev.clone(), "$dev/Toolchains/XcodeDefault.xctoolchain/usr/bin", "$dev/usr/bin"] { more.push(d.clone()) }
+            break
+        }
+    }
+    let gits = gits_of(place)
+    Ground { project: place, own: mine, tools: more, around, gits }
+}
+
+/// A path that means the same to everybody who reads it.
+fn plain(path: str) -> bool {
+    if !path.starts_with("/") { return false }
+    for b in std.bytes.of_str(path) { if b < 32 || b == 127 { return false } }
+    !path.split("/").contains("..")
+}
+
+pub fn id(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.file_id() } catch { _ => .None }
+}
+
+pub fn folder(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind == .Dir } catch { _ => false }
+}
+
+/// What `path` is and what it lies in, up to the root. These are compared and not names, because one folder can be
+/// written in several ways.
+pub fn chain(path: str) -> Vec<std.sys.FileId> needs { std.sys.Fs } {
+    let out: Vec<std.sys.FileId> = []
+    let at = path.clone()
+    while true {
+        if id(at) is .Some(x) { out.push(x) }
+        if at == "/" { break }
+        at = std.path.parent(at) ?? "/"
+    }
+    out
+}
+
+/// Where `path` really is, unless that would open more than a project or a tool. `mine` may lie where apps keep their
+/// things, since nothing else is in it.
+fn checked(path: str, home: str, mine: bool) -> str needs { std.sys.Fs } fails { hands.Unfenced } {
+    if !plain(path) { fail no("A folder has to be named in full and in plain text.") }
+    let real = try { std.sys.Fs.resolve(path)? } catch { _ => fail no("$path cannot be found.") }
+    let .Some(it) = id(real) else { fail no("$path cannot be found.") }
+    if !plain(real) { fail no("$path leads to a folder whose name is not plain text.") }
+    let up = chain(real)
+    if up.len() < 3 { fail no("$real is too much to open.") }
+    for b in BROAD { if id(b) == .Some(up[1]) { fail no("$real is too much to open.") } }
+    let base = if plain(home) { std.sys.Fs.resolve(home) ?? "" } else { "" }
+    if !folder(base) { fail no("Without a home folder nobody can say what is safe to open.") }
+    if chain(base).contains(it) { fail no("$real holds a whole home folder.") }
+    for s in SECRETS {
+        let secret = std.sys.Fs.resolve(std.path.join(base, s)) ?? std.path.join(base, s)
+        let within = if id(secret) is .Some(x) { !mine && up.contains(x) } else { false }
+        if within || chain(secret).contains(it) { fail no("$real has to do with ~/$s, where sign-ins are kept.") }
+    }
+    real
+}
+
+/// The job's own folder, which only you can open.
+fn private(own: str, home: str) -> str needs { std.sys.Fs } fails { hands.Unfenced } {
+    let real = checked(own, home, true)?
+    let is = try { std.sys.Fs.lstat(real)? } catch { _ => fail no("$own cannot be found.") }
+    if is.kind != .Dir || is.mode & 0x3F != 0 { fail no("$own is not a folder that only you can open.") }
+    furnish(real)?
+    real
+}
+
+/// Its home and its folder for temporary files. A program may have removed them.
+fn furnish(own: str) needs { std.sys.Fs } fails { hands.Unfenced } {
+    for x in ["home", "tmp"] { try { std.sys.Fs.make_dir_all("$own/$x")? } catch { _ => fail no("$own cannot be written.") } }
+}
+
+/// The git folders in the project. `.git` can also be a file or a link that names another place. One outside the project
+/// stays shut, one inside is guarded like `.git` itself.
+fn gits_of(project: str) -> Vec<str> needs { std.sys.Fs } {
+    let git = "$project/.git"
+    let out: Vec<str> = []
+    let kind = try { std.sys.Fs.lstat(git)?.kind } catch { _ => return out }
+    if kind == .Dir { return [git] }
+    let first = if kind == .Symlink { std.sys.Fs.resolve(git) ?? "" } else { named(git, "gitdir:", project) }
+    let second = if first.is_empty() { "" } else { named("$first/commondir", "", first) }
+    let .Some(top) = id(project) else { return out }
+    for place in [first, second] { if folder(place) && chain(place).contains(top) && id(place) != .Some(top) && !out.contains(place) { out.push(place.clone()) } }
+    out
+}
+
+/// The place that a small file of git names, or "".
+fn named(file: str, start: str, from: str) -> str needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_regular_bounded_nofollow(file, 4_096)?.to_str()? } catch { _ => return "" }
+    if !text.starts_with(start) { return "" }
+    let to = text[start.len()..].trim()
+    if to.is_empty() { return "" }
+    std.sys.Fs.resolve(if to.starts_with("/") { to } else { "$from/$to" }) ?? ""
+}
+
+/// What a program may do on macOS. The last rule that fits counts. Paths come as parameters, never as text.
+const RULES: str = r#"(version 1)
+(deny default)
+; The kernel lets a program signal only what came from the same start of the sandbox. KEEPER relies on it, and tries
+; every process there is, which would fill the system's log.
+(deny signal (with no-log))
+(allow signal (target same-sandbox))
+(allow process-exec process-fork)
+(allow process-info* (target self))
+(allow sysctl-read)
+(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo"))
+(allow file-read-metadata
+    (literal "/etc") (literal "/tmp") (literal "/var") (literal "/private/tmp") (literal "/private/var") (literal "/private/var/db")
+    (literal "/private/var/db/xcode_select_link") (literal "/opt") (literal "/opt/homebrew") (literal "/opt/homebrew/etc")
+    (literal "/Library") (literal "/Library/Developer")
+    (path-ancestors (param "PROJECT")) (path-ancestors (param "OWN")))
+(allow file-read* (literal "/")
+    (subpath "/usr") (subpath "/bin") (subpath "/sbin") (subpath "/System") (subpath "/Library/Apple")
+    (subpath "/Library/Developer/CommandLineTools") (subpath "/private/etc") (subpath "/private/var/db/timezone")
+    (subpath "/private/var/select") (literal "/dev/autofs_nowait") (literal "/dev/dtracehelper") (literal "/dev/random")
+    (literal "/dev/urandom") (literal "/dev/zero"))
+; Services keep their data and their passwords here.
+(deny file-read* (subpath "/usr/local/etc") (subpath "/usr/local/var"))
+(allow file-read*
+    (regex #"^/(opt/homebrew|usr/local)/(bin|sbin|Cellar|Frameworks|opt|lib|libexec|share|include)(/|$)")
+    (regex #"^/(opt/homebrew|usr/local)/etc/(openssl@[0-9.]+|ca-certificates|gitconfig)(/|$)"))
+(allow file-read* file-write*
+    (literal "/dev/null") (literal "/dev/stdin") (literal "/dev/stdout") (literal "/dev/stderr") (subpath "/dev/fd")
+    (subpath (param "PROJECT")) (subpath (param "OWN")))
+; Otherwise a link could take their place, and lead the next job elsewhere.
+(deny file-write-unlink (literal (param "PROJECT")) (literal (param "OWN")))
+; Git also looks into git folders further down, so none may be made there.
+(deny file-write* (require-all (subpath (param "PROJECT")) (regex #"/\.[gG][iI][tT](/|$)")))
+"#
+
+fn rules(g: Ground) -> str {
+    let out = RULES.clone()
+    for i in 0..g.tools.len() { out.push("(allow file-read* (subpath (param \"TOOL$i\")))(allow file-read-metadata (path-ancestors (param \"TOOL$i\")))\n") }
+    let places: Vec<str> = ["(string-append (param \"PROJECT\") \"/.git\")"]
+    for i in 0..g.gits.len() { places.push("(param \"GIT$i\")") }
+    for p in places { out.push("(allow file-write* (subpath $p))\n") }
+    for p in places {
+        out.push("(deny file-write* (literal $p)")
+        for x in GIT { out.push(" (subpath (string-append $p \"/$x\"))") }
+        out.push(")\n")
+    }
+    out
+}
+
+/// Runs in the sandbox beside the program, for a program can leave its group and its parent and go on. When the program
+/// has ended, or on a signal, this ends whatever the kernel lets it reach, which is what the program started and nothing
+/// else. Before anything starts it makes sure that it cannot reach us. Ids only go up, so one look from the lowest to the
+/// highest also meets a process that keeps handing on to the next; and it looks until nothing new was there three times.
+/// What has ended and was not collected by its parent still answers, so only new ones count. Its first byte says that it
+/// holds, and its last eight, which nobody is left to forge, how the program ended.
+const KEEPER: str = r#"
+my $us = getppid;
+$us > 1 && !kill(0, $us) && $! == 1 or exit 1;
+my $end = time + shift;
+my $stop;
+$SIG{$_} = sub { } for qw(HUP INT QUIT TERM CHLD);
+$SIG{USR1} = sub { $stop = 1 };
+syswrite STDERR, "\0";
+my $how = -1;
+my $kid = fork;
+exit 1 unless defined $kid;
+if (!$kid) {
+    setpgrp;
+    exec { $ARGV[0] } @ARGV;
+    syswrite STDERR, "$ARGV[0]: $!\n";
+    exit 127;
+}
+open STDIN, "<", "/dev/null";
+open STDOUT, ">", "/dev/null";
+until ($stop || time > $end || getppid != $us) {
+    if (waitpid($kid, 1) == $kid) { $how = $?; last }
+    select undef, undef, undef, 0.05;
+}
+my ($calm, %before) = 0;
+while ($calm < 3) {
+    my %now;
+    for my $p (2 .. 99999) { $now{$p} = 1 if $p != $$ && kill(0, $p) && kill(9, $p) }
+    1 while waitpid(-1, 1) > 0;
+    $calm = (grep { !$before{$_} } keys %now) ? 0 : $calm + 1;
+    %before = %now;
+}
+syswrite STDERR, sprintf("%08d", $how);
+exit 0;
+"#
+/// The same first byte, where the program ends with its fence or has none.
+const MARK: str = r#"printf '\0' >&2; exec "$@""#
+/// How long the keeper waits for us beyond the limit. It only matters when we are gone.
+const GRACE: u64 = 30
+const DAY: u64 = 86_400
+
+/// The program with everything around it, as it is started.
+pub fn command(os: std.os.Os, g: Ground, r: hands.Run) -> std.sys.Command {
+    let args: Vec<str> = []
+    let program = "/bin/sh"
+    if !g.around && os == .MacOs {
+        program = SANDBOX_EXEC
+        args = ["-p", rules(g), "-D", "PROJECT=${g.project}", "-D", "OWN=${g.own}"]
+        for i in 0..g.tools.len() { args.append_move(["-D", "TOOL$i=${g.tools[i]}"]) }
+        for i in 0..g.gits.len() { args.append_move(["-D", "GIT$i=${g.gits[i]}"]) }
+        args.append_move(["--", PERL, "-e", KEEPER, "${std.num.min(r.seconds, DAY) + GRACE}"])
+    } else {
+        if !g.around {
+            program = BWRAP
+            args = walls(g)
+            args.append_move(["--", "/bin/sh"])
+        }
+        args.append_move(["-c", MARK, "sh"])
+    }
+    args.push(r.program.clone())
+    for a in r.args { args.push(a.clone()) }
+    std.sys.Command { program, args, cwd: g.project.clone(), env: .Some(surroundings(os, g)), stdout: .Capture, stderr: .Capture, timeout_ns: 0 }
+}
+
+/// The walls on Linux. What is not named here is not there. A git folder is mounted on itself, so that it cannot be moved.
+fn walls(g: Ground) -> Vec<str> {
+    let out: Vec<str> = ["--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent", "--new-session", "--cap-drop", "ALL", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--ro-bind", "/usr", "/usr"]
+    for p in ["/bin", "/sbin", "/lib", "/lib64", "/etc/alternatives", "/etc/ld.so.cache", "/etc/passwd", "/etc/group", "/etc/nsswitch.conf", "/etc/localtime"] { bind(mut out, "--ro-bind-try", p) }
+    for t in g.tools { bind(mut out, "--ro-bind", t) }
+    bind(mut out, "--bind", g.project)
+    bind(mut out, "--bind", g.own)
+    bind(mut out, "--ro-bind-try", "${g.project}/.git")
+    for p in g.gits {
+        bind(mut out, "--bind", p)
+        for x in GIT { bind(mut out, "--ro-bind-try", "$p/$x") }
+    }
+    out.append_move(["--chdir", g.project.clone()])
+    out
+}
+
+fn bind(mut out: Vec<str>, how: str, path: str) { out.append_move([how.clone(), path.clone(), path.clone()]) }
+
+/// All that a program sees of its surroundings. Nothing of ours is in it.
+fn surroundings(os: std.os.Os, g: Ground) -> Vec<str> {
+    let mac = os == .MacOs
+    let path: Vec<str> = []
+    // A colon would make two folders of one.
+    for t in g.tools { if t.ends_with("/bin") && !t.contains(":") { path.push(t.clone()) } }
+    if mac { path.push("/opt/homebrew/bin") }
+    path.append_move(["/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"])
+    let out: Vec<str> = ["HOME=${g.own}/home", "TMPDIR=${g.own}/tmp", "PATH=${std.text.join(path, ":")}", "LANG=${if mac { "en_US.UTF-8" } else { "C.UTF-8" }}", "TERM=dumb", "NO_COLOR=1"]
+    if mac {
+        let dev = TOOLS.clone()
+        for t in g.tools { if t.ends_with("/Contents/Developer") { dev = t.clone() } }
+        out.push("DEVELOPER_DIR=$dev")
+    }
+    out
+}
+
+pub layer hands.Fence.Os(g: Ground): hands.Fence needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    fn run(r: hands.Run, go_on: () -> bool) -> hands.Ran fails { hands.Unfenced } {
+        let os = std.os.target()
+        let start = command(os, g, r)
+        furnish(g.own)?
+        let absent = if os == .Linux && !g.around { missing(g) } else { [] }
+        let ran = try watch(start, os == .MacOs && !g.around, r, go_on)
+        for p in absent { if std.sys.Fs.exists(p) ?? true { try { std.sys.Fs.remove_tree(p)? } catch { _ => fail no("$p was made and cannot be removed.") } } }
+        ran?
+    }
+}
+
+/// The parts of git that are not there. On Linux only what is there can be guarded, so these are removed if they turn up.
+fn missing(g: Ground) -> Vec<str> needs { std.sys.Fs } {
+    let all: Vec<str> = ["${g.project}/.git"]
+    for p in g.gits { for x in GIT { all.push("$p/$x") } }
+    all.retain({ p => !(std.sys.Fs.exists(p) ?? true) })
+    all
+}
+
+const MS: u64 = 1_000_000
+const SECOND: u64 = 1_000_000_000
+/// How long it may take to start, and to end when it is told to.
+const PATIENCE: u64 = 15 * SECOND
+const CHUNK: u64 = 65_536
+const TAIL: u64 = 8
+
+/// One output. Of a long one it keeps the first and the last part.
+struct Ear { most: u64, first: std.bytes.Bytes, last: std.bytes.Bytes, all: u64 = 0, shut: bool = false }
+
+fn Ear.new(most: u64) -> Ear { Ear { most, first: std.bytes.Bytes.new(), last: std.bytes.Bytes.new() } }
+
+fn Ear.hear(mut e: Ear, b: [u8]) {
+    e.all += b.len()
+    let n = std.num.min(e.most - e.most / 2 - e.first.len(), b.len())
+    e.first.push_bytes(b[..n])
+    e.last.push_bytes(b[n..])
+    if e.last.len() > e.most / 2 + CHUNK { e.trim() }
+}
+
+fn Ear.trim(mut e: Ear) {
+    let n = e.last.len()
+    if n <= e.most / 2 { return }
+    let kept = std.bytes.Bytes.new()
+    kept.push_bytes(e.last.view_of()[n - e.most / 2..])
+    e.last = kept
+}
+
+fn Ear.heard(mut e: Ear) -> hands.Heard {
+    e.trim()
+    let bytes = e.first.view_of().to_vec()
+    let first = bytes.len()
+    bytes.append_move(e.last.view_of().to_vec())
+    let left_out = e.all - bytes.len()
+    hands.Heard { bytes, first: if left_out == 0 { 0 } else { first }, left_out }
+}
+
+/// Both outputs, as they come. The errors begin with the mark, and may end with the keeper's word.
+struct Ears { out: Ear, err: Ear, keeps: bool, marked: bool = false, tail: std.bytes.Bytes }
+
+/// Reads what is there, waiting a moment for it. Says whether there was anything.
+fn Ears.listen(mut e: Ears, mut c: std.sys.IoChild, wait: u64) -> bool {
+    let b = std.bytes.Bytes.new()
+    if !e.out.shut {
+        match try c.read_stdout_within(mut b, wait) {
+            .Ok(n) => e.out.shut = n == 0
+            .Err(x) => e.out.shut = lost(x)
+        }
+        e.out.hear(b.view_of())
+    }
+    let some = b.len() > 0
+    b.clear()
+    if !e.err.shut {
+        match try c.read_stderr_within(mut b, if e.out.shut { wait } else { 0 }) {
+            .Ok(n) => e.err.shut = n == 0
+            .Err(x) => e.err.shut = lost(x)
+        }
+        let from: u64 = 0
+        if !e.marked && b.len() > 0 && b.view_of()[0] == 0 { e.marked = true; from = 1 }
+        e.tail.push_bytes(b.view_of()[from..])
+        let n = e.tail.len()
+        let keep = if e.keeps { std.num.min(n, TAIL) } else { 0 }
+        e.err.hear(e.tail.view_of()[..n - keep])
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(e.tail.view_of()[n - keep..])
+        e.tail = rest
+    }
+    some || b.len() > 0
+}
+
+fn lost(e: std.sys.IoError) -> bool { e.kind != .TimedOut }
+
+/// Starts it, feeds it and listens to it until it has ended.
+fn watch(start: std.sys.Command, keeps: bool, r: hands.Run, go_on: () -> bool) -> hands.Ran needs { std.sys.Process, std.sys.Clock } fails { hands.Unfenced } {
+    let how = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
+    let c = try { std.sys.spawn_io(start, how)? } catch {
+        // The model wrote something that no system takes. It can do better.
+        std.sys.IoError { kind: .Invalid | .Other { code: 7 }, .. } => return hands.Ran { end: .Code(126), err: hands.Heard { bytes: std.bytes.of_str("This command is too long, or holds a zero byte.") } }
+        _ => fail no("${start.program} could not be started.")
+    }
+    // This ends what is left of its group too.
+    defer std.sys.IoChild.abort(move c)
+    let ears = Ears { out: Ear.new(r.most_bytes), err: Ear.new(r.most_bytes), keeps, tail: std.bytes.Bytes.new() }
+    let since = std.sys.Clock.now()
+    let limit = std.num.clamp(r.seconds, 1, DAY) * SECOND
+    let (given, open) = (0u64, true)
+    let why: Option<hands.End> = .None
+    let told: u64 = 0
+    let exit = std.sys.Exit.Unknown
+    while true {
+        let fed = false
+        if given < r.input.len() {
+            match try c.write_some(r.input.view_of()[given..std.num.min(given + CHUNK, r.input.len())]) {
+                .Ok(n) => { given += n; fed = true }
+                .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {}
+                // It does not want the rest.
+                .Err(_) => given = r.input.len()
+            }
+        }
+        if open && given == r.input.len() { c.close_stdin(); open = false }
+        let some = ears.listen(mut c, if fed { 0 } else { 5 * MS })
+        if !some && ears.out.shut && ears.err.shut { std.sys.Clock.sleep(std.time.millis(5)) }
+        match try c.try_wait() {
+            .Ok(.Some(x)) => { exit = x; break }
+            .Ok(.None) => {}
+            .Err(_) => fail no("Nobody can say whether it has ended.")
+        }
+        let now = std.sys.Clock.now()
+        if why.is_some() {
+            if now - told > PATIENCE { fail no("It could not be ended.") }
+            continue
+        }
+        if !ears.marked {
+            if now - since > PATIENCE { fail no("The fence did not come up in time.") }
+            continue
+        }
+        if !go_on() { why = .Some(.Stopped) } else if now - since > limit { why = .Some(.Late) } else { continue }
+        told = now
+        // It is our child and has not been collected, so the number is still its own.
+        let signals: Vec<i32> = if keeps { [30, 19] } else { [9] }
+        for s in signals { let _ = try std.sys.Process.kill(c.pid().to_u64(), s) }
+    }
+    // What was written before the end can still be on its way. Without a fence somebody else may hold an output open.
+    let ended = std.sys.Clock.now()
+    while !(ears.out.shut && ears.err.shut) && std.sys.Clock.now() - ended < SECOND { if !ears.listen(mut c, 20 * MS) { break } }
+    if !ears.marked { fail no("The fence did not come up. ${said(mut ears)}".trim()) }
+    let end = if keeps { kept(exit, ears.tail)? } else {
+        match exit {
+            .Code { code } => hands.End.Code(code)
+            .Signal { number } => hands.End.Signal(number.to_i32())
+            .Unknown => fail no("Nobody can say how it ended.")
+        }
+    }
+    hands.Ran { end: why ?? end, out: ears.out.heard(), err: ears.err.heard() }
+}
+
+/// What came instead of the mark, for a person to read.
+fn said(mut e: Ears) -> str {
+    e.err.hear(e.tail.view_of())
+    hands.clean(std.text.from_utf8_lossy(e.err.heard().bytes), 300)
+}
+
+/// How the program ended, from the keeper, who only says so once nothing is left.
+fn kept(exit: std.sys.Exit, tail: std.bytes.Bytes) -> hands.End fails { hands.Unfenced } {
+    let text = tail.to_str() ?? ""
+    if exit != .Code(0) || text.len() != TAIL { fail no("It ended the program that watches over it. Something that it started may still run.") }
+    // It told the keeper itself to end everything.
+    if text.starts_with("-") { return .Stopped }
+    let n = std.num.parse_u64(text) ?? 0
+    if n % 128 == 0 { .Code((n / 256).to_u8()) } else { .Signal((n % 128).to_i32()) }
+}

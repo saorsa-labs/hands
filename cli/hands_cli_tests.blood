@@ -1,0 +1,74 @@
+namespace hands_cli.tests
+
+fn call(id: str) -> hands.Call { hands.Call { id: id.clone(), tool: "bash", args: "{\"command\":\"ls\"}" } }
+
+fn ended(close: hands.Close, words: Vec<hands.Word>) -> hands.Finished { hands.Finished { close: close.clone(), used: hands.Used { ms: 5, asks: 2, tokens: 70 }, words: words.clone() } }
+
+test "what was typed is read, and nothing in it is guessed" {
+    let w = hands_cli.wish.read(["--at", "http://127.0.0.1:8080", "--kit", "shell", "--minutes", "2", "--asks", "7", "--tokens", "9", "--window", "32768", "--around", "--check", "--strange"]) ?? hands_cli.wish.Wish {}
+    assert w.at == "http://127.0.0.1:8080" && w.kit == .Shell && w.around && w.project == "." && w.check == "--strange"
+    assert w.limits == hands.Limits { ms: 120_000, asks: 7, tokens: .Some(9) } && w.window == .Some(32_768)
+    let bad: Vec<Vec<str>> = [[], ["--model", "m"], ["--at"], ["--at", ""], ["--at", "x", "--kit", "all"], ["--at", "x", "--asks", "0"], ["--at", "x", "--asks", "-1"], ["--at", "x", "--minutes", "99999999999999999999"], ["--at", "x", "--minutes", "18446744073709551615"], ["--at", "x", "--projects", "y"], ["--at", "x", "task"]]
+    for b in bad { assert hands_cli.wish.read(b).is_none() }
+}
+
+test "each event is one line, whatever the model wrote" {
+    let line = hands_cli.lines.of(.Said("a\n{\"event\":\"end\"}\u{2028}\u{1b}[2J")) ?? ""
+    assert !line.contains("\n") && !line.contains("\u{1b}") && line.starts_with("{\"event\":\"said\",\"text\":\"a\\n")
+    assert hands_cli.lines.of(.Said("")).is_none()
+    assert hands_cli.lines.of(.Doing(call("1"))) == .Some("{\"event\":\"doing\",\"tool\":\"bash\",\"args\":\"{\\\"command\\\":\\\"ls\\\"}\"}")
+    assert hands_cli.lines.of(.Shortened { from: 9, to: 4 }) == .Some("{\"event\":\"shortened\",\"from\":9,\"to\":4}")
+}
+
+test "a long result is shortened between characters" {
+    let long = ""
+    for _ in 0..3_000 { long.push("é") }
+    let line = hands_cli.lines.of(.Did { id: "1", tool: "read", ok: true, text: long }) ?? ""
+    let n: u64 = 0
+    for c in line.chars() { if c == 233 { n += 1 } }
+    assert n == 2_000 && line.ends_with("é\"}")
+}
+
+test "the last line says how it closed, and so does the number" {
+    let words: Vec<hands.Word> = [.You("Do it"), .Said { text: "Half of it", thought: "", calls: [call("1")] }, .Said { text: "", thought: "", calls: [] }]
+    assert hands_cli.lines.end(ended(.Spent, words)) == "{\"event\":\"end\",\"how\":\"spent\",\"text\":\"Half of it\",\"why\":\"A limit was reached.\",\"ms\":5,\"asks\":2,\"tokens\":70}"
+    assert hands_cli.lines.end(ended(.Done("All of it"), words)).contains("\"how\":\"done\",\"text\":\"All of it\",\"why\":\"\"")
+    let codes = [hands_cli.lines.code(c) for c in [hands.Close.Done(""), .Unproven(""), .Stuck, .Trouble(.Busy), .Unfenced(""), .Spent, .Stopped]]
+    assert codes == [0u8, 1, 1, 1, 1, 3, 4]
+}
+
+test "a kept conversation comes back, without the rules" {
+    let words: Vec<hands.Word> = [.Rules("Be kind"), .You("Find \"é\""), .Said { text: "Yes", thought: "Hm", calls: [call("1"), call("2")] }, .Result { id: "1", tool: "bash", text: "a" }, .Result { id: "2", tool: "bash", text: "b\0" }, .Said { text: "Done", thought: "", calls: [] }]
+    assert hands_cli.kept.words(hands_cli.kept.text(words)) == .Some(words.slice(1, words.len()))
+}
+
+test "something else than a conversation is refused" {
+    let odd: Vec<str> = ["", "[]", "{}", "{\"format\":\"hands-conversation/2\",\"words\":[]}", "{\"format\":\"hands-conversation/1\",\"words\":[{\"who\":\"you\",\"text\":\"x\"}]}"]
+    for o in odd { assert hands_cli.kept.words(o).is_none() }
+}
+
+test "a conversation is kept for you alone, and never in the project, by whatever name" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("hands-kept")?
+        defer { let _ = try t.close() }
+        let dir = std.sys.Fs.resolve(t.path())?
+        let project = std.path.join(dir, "project")
+        std.sys.Fs.make_dir_all(std.path.join(project, "deep"))?
+        std.sys.Fs.symlink(std.path.join(project, "deep"), std.path.join(dir, "way"))?
+        let good = hands_cli.kept.outside(std.path.join(dir, "talk.json"), project)?
+        assert good == std.path.join(dir, "talk.json") && hands_cli.kept.load(good)?.is_empty()
+        for p in ["project/talk.json", "project/deep/talk.json", "way/talk.json", "project/deep/../talk.json", "nowhere/talk.json", "project/.."] {
+            assert (try hands_cli.kept.outside(std.path.join(dir, p), project)).is_err()
+        }
+        // On a disk that does not tell large letters from small ones it is the same folder.
+        if std.sys.Fs.exists(std.path.join(dir, "PROJECT"))? { assert (try hands_cli.kept.outside(std.path.join(dir, "PROJECT/talk.json"), project)).is_err() }
+        let words: Vec<hands.Word> = [.You("Hello")]
+        std.sys.write_text(good, "old")?
+        hands_cli.kept.save(good, words)?
+        assert std.sys.Fs.stat(good)?.mode & 0o777 == 0o600 && hands_cli.kept.load(good)? == words
+        assert std.sys.Fs.list(dir)?.len() == 3
+        // A link could lead to a file that the model wrote.
+        std.sys.Fs.symlink(good, std.path.join(dir, "link.json"))?
+        assert (try hands_cli.kept.load(std.path.join(dir, "link.json"))).is_err()
+    }
+}

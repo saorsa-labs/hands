@@ -1,0 +1,373 @@
+/// The four tools: read, write, edit and bash. All they do is done by programs of the system in the fence.
+namespace hands.tools
+
+/// How a call went. `text` is what the model hears.
+@derive(Eq, Show)
+pub struct Acted { pub ok: bool, pub text: str, pub stopped: bool = false }
+
+/// What a call comes to, when it is understood.
+enum Deed {
+    Read { path: str, from: u64, lines: u64 }
+    Write { path: str, content: str }
+    Edit { path: str, old: str, new: str }
+    Bash { command: str, seconds: u64 }
+}
+
+/// Why it is not understood, in words for the model.
+struct Wrong { why: str }
+
+const MOST_LINES: u64 = 2_000
+const MOST_READ: u64 = 50_000
+/// Of each of the two outputs of a command.
+const MOST_HEARD: u64 = 30_000
+const MOST_EDITED: u64 = 4_000_000
+/// Linux takes no single argument of more than 128 KB.
+const MOST_COMMAND: u64 = 100_000
+/// No file has more lines, and no command takes longer.
+const HUGE: u64 = 1_000_000_000
+const SECONDS: u64 = 120
+/// For what is no command of the model's own.
+const SOON: u64 = 30
+
+const THERE_ARE: str = "There are read, write, edit and bash. Whatever has no tool of its own is done with bash, such as ls, grep or git."
+
+/// Says what is wrong with a path in plain words, where some programs say nothing, and never opens what is no file: a
+/// pipe would keep it waiting. The path is `$1`, and what is to be done with it follows.
+const FILE_ONLY: str = r#"if [ -d "$1" ]; then echo "It is a folder. List it with bash and ls." >&2; exit 1; fi
+if [ ! -e "$1" ]; then echo "There is no such file." >&2; exit 1; fi
+if [ ! -f "$1" ]; then echo "It is not an ordinary file." >&2; exit 1; fi
+shift; exec "$@""#
+
+/// First beside it and counted, so that a stop, a full disk or our own end leaves the file as it was.
+const WRITE: str = r#"if [ -d "$1" ]; then echo "It is a folder." >&2; exit 1; fi
+if [ -e "$1" ] && [ ! -f "$1" ]; then echo "It is not an ordinary file." >&2; exit 1; fi
+t="${TMPDIR:-/tmp}/written.$$"
+cat > "$t" && [ "$(wc -c < "$t")" -eq "$3" ] || { rm -f "$t"; echo "Not all of it could be stored. The file is as it was." >&2; exit 1; }
+mkdir -p -- "$2" && cat "$t" > "$1"; n=$?; rm -f "$t"; exit $n"#
+
+const BASH: str = r#"if [ -x /bin/bash ]; then exec /bin/bash -c "$1"; fi; exec /bin/sh -c "$1""#
+
+/// The tools as the model is told of them. This is the whole manual that it gets.
+pub fn all(kit: hands.Kit) -> Vec<hands.Tool> {
+    let bash = "Runs a shell command in the project folder and shows what it writes, and its exit code when that is not 0. Each call starts afresh: no cd, no variable and no program in the background lasts until the next. Nobody can type an answer into it. `seconds` is how long it may take, 120 if you do not say. Of a long output the middle is left out."
+    let takes = r#"{"type":"object","properties":{"command":{"type":"string"},"seconds":{"type":"integer"}},"required":["command"]}"#
+    if kit == .Shell { return [hands.Tool { name: "bash", about: "$bash Read files with cat or sed -n, and write them with cat > FILE <<'END'.", takes }] }
+    [
+        hands.Tool {
+            name: "read"
+            about: "Shows a text file with its lines numbered, at most 2,000 lines or 50 KB at once. `from` is the first line to show and `lines` how many; without them it starts at the top. It says when there is more."
+            takes: r#"{"type":"object","properties":{"path":{"type":"string"},"from":{"type":"integer"},"lines":{"type":"integer"}},"required":["path"]}"#
+        }
+        hands.Tool {
+            name: "write"
+            about: "Writes a file that holds exactly `content`, and makes the folders it needs. What was in the file before is gone, so use edit to change a part."
+            takes: r#"{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}"#
+        }
+        hands.Tool {
+            name: "edit"
+            about: "Replaces one piece of a text file. `old` has to be in the file exactly once, with the same white space, and without the line numbers that read shows. If it is there more often, put some of the lines around it into `old` too. `new` comes in its place, and may be empty."
+            takes: r#"{"type":"object","properties":{"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"}},"required":["path","old","new"]}"#
+        }
+        hands.Tool { name: "bash", about: bash, takes }
+    ]
+}
+
+/// The call with the tool's real name and with arguments that are whole, or what the model has to hear instead. Models
+/// have learnt many names for the same tools, and these are understood. Whatever else came with them is left out, so
+/// that nobody approves one thing and gets another.
+pub fn real(c: hands.Call) -> std.Result<hands.Call, str> {
+    match try understood(c) {
+        .Ok(d) => {
+            let (tool, args) = d.plain()
+            .Ok(hands.Call { id: c.id.clone(), tool, args })
+        }
+        .Err(w) => .Err(w.why.clone())
+    }
+}
+
+/// Does it. The model hears about `most_bytes` at most, because the rest would be cut out of the middle later. `go_on` is asked again and again while it runs.
+pub fn act(c: hands.Call, left_seconds: u64, go_on: () -> bool, most_bytes: u64 = HUGE) -> Acted needs { hands.Fence } fails { hands.Unfenced } {
+    let d = match try understood(c) { .Ok(d) => d, .Err(w) => return no(w.why) }
+    if left_seconds == 0 { return no("Not done: the time for the whole job is over.") }
+    match d {
+        .Read { path, from, lines } => read(path, from, lines, left_seconds, std.num.clamp(most_bytes, 1_000, MOST_READ), go_on)?
+        .Write { path, content } => write(path, std.bytes.of_str(content).view_of(), left_seconds, go_on)?
+        .Edit { path, old, new } => edit(path, old, new, left_seconds, go_on)?
+        .Bash { command, seconds } => bash(command, seconds, left_seconds, std.num.clamp(most_bytes / 2, 1_000, MOST_HEARD), go_on)?
+    }
+}
+
+fn no(why: str) -> Acted { Acted { ok: false, text: why.clone() } }
+
+priv fn Deed.plain(d: Deed) -> (str, str) {
+    match d {
+        .Read { path, from, lines } => ("read", "{\"path\":${std.json.encode(path)},\"from\":$from,\"lines\":$lines}")
+        .Write { path, content } => ("write", "{\"path\":${std.json.encode(path)},\"content\":${std.json.encode(content)}}")
+        .Edit { path, old, new } => ("edit", "{\"path\":${std.json.encode(path)},\"old\":${std.json.encode(old)},\"new\":${std.json.encode(new)}}")
+        .Bash { command, seconds } => ("bash", "{\"command\":${std.json.encode(command)},\"seconds\":$seconds}")
+    }
+}
+
+fn understood(c: hands.Call) -> Deed fails { Wrong } {
+    let tool = match bare(c.tool) {
+        "read" | "readfile" | "fileread" | "view" | "viewfile" | "open" | "openfile" | "cat" => "read"
+        "write" | "writefile" | "writetofile" | "filewrite" | "create" | "createfile" | "savefile" => "write"
+        "edit" | "editfile" | "fileedit" | "strreplace" | "stringreplace" | "replace" | "replaceinfile" | "searchreplace" => "edit"
+        "bash" | "shell" | "sh" | "zsh" | "cmd" | "command" | "terminal" | "run" | "exec" | "execute" | "localshell" | "runbash" | "executebash" | "runshell" | "runcommand" | "execcommand" | "executecommand" | "shellcommand" | "runshellcommand" | "runterminalcmd" | "runinterminal" => "bash"
+        // One tool for three, which says in `command` what it is to do.
+        "strreplaceeditor" | "strreplacebasededittool" | "texteditor" => match bare(text(given(c.args)?, "edit", ["command"])?) {
+            "view" => "read"
+            "create" => "write"
+            "strreplace" => "edit"
+            _ => fail Wrong { why: "This is not known here. $THERE_ARE" }
+        }
+        _ => fail Wrong { why: "There is no tool `${short(c.tool)}`. $THERE_ARE" }
+    }
+    let a = given(c.args)?
+    match tool {
+        "read" => {
+            let from = std.num.clamp(number(a, "from", ["from", "offset", "start", "startline", "fromline", "line"])? ?? 1, 1, HUGE)
+            let end = number(a, "end", ["end", "endline", "toline"])?
+            let lines = number(a, "lines", ["lines", "limit", "count", "numlines", "maxlines"])? ?? 0
+            if lines == 0 && end is .Some(e) && e >= from { lines = std.num.min(e, HUGE) - from + 1 }
+            Deed.Read { path: path(a, tool)?, from, lines: if lines == 0 { MOST_LINES } else { std.num.min(lines, MOST_LINES) } }
+        }
+        "write" => Deed.Write { path: path(a, tool)?, content: text(a, tool, ["content", "contents", "filetext", "text", "data"])? }
+        "edit" => Deed.Edit {
+            path: path(a, tool)?
+            old: text(a, tool, ["old", "oldstring", "oldstr", "oldtext", "search", "find"])?
+            new: text(a, tool, ["new", "newstring", "newstr", "newtext", "replace", "replacement"])?
+        }
+        _ => {
+            if one(a, ["cwd", "workdir", "workingdirectory", "directory"]) is .Some(f) && f.as_str() != .Some(".") { fail Wrong { why: "Nothing was run. bash always starts in the project folder: begin the command with cd FOLDER &&" } }
+            let command = spoken(a)?
+            if command.trim_view().is_empty() || command.contains("\0") { fail Wrong { why: "Nothing was run. `command` is empty, or has a zero byte in it." } }
+            if command.len() > MOST_COMMAND { fail Wrong { why: "Nothing was run. The command is too long: put it into a file first, in smaller parts, and run that." } }
+            let ms = number(a, "timeout_ms", ["timeoutms"])?
+            let named = number(a, "seconds", ["seconds", "timeoutseconds", "timeoutsecs", "timeoutsec"])?
+            // Many models know `timeout` from tools that count it in thousandths.
+            if named.is_none() && number(a, "timeout", ["timeout"])? is .Some(n) { if n >= 10_000 { ms = .Some(n) } else { named = .Some(n) } }
+            let seconds = named ?? (std.num.min(ms ?? 0, HUGE) + 999) / 1_000
+            Deed.Bash { command, seconds: if seconds == 0 { SECONDS } else { std.num.min(seconds, HUGE) } }
+        }
+    }
+}
+
+/// A name without what models vary: `functions.ReadFile` and `read_file` are the same.
+fn bare(name: str) -> str {
+    let out = ""
+    for c in name.chars() {
+        // What follows belongs to the way the model speaks: `bash<|channel|>commentary`.
+        if c == '<' { break }
+        if c == '.' || c == ':' || c == '/' { out = "" } else if c != '_' && c != '-' && c != ' ' { out.push_scalar(c) }
+    }
+    std.text.ascii_lower_str(out)
+}
+
+fn short(s: str) -> str { s[0..s.floor_char_boundary(std.num.min(s.len(), 60))].clone() }
+
+/// The arguments. Some models write them as a text that holds JSON.
+fn given(args: str) -> std.json.Value fails { Wrong } {
+    let v = try { std.json.Value.parse(args)? } catch { _ => fail Wrong { why: "Nothing was done. The arguments are not whole JSON. Ask again with one JSON object; in it, a line break is \\n and a quote is \\\"." } }
+    if v.as_str() is .Some(inner) { v = std.json.Value.parse(inner) ?? std.json.Value.Null }
+    if !v.is_object() { fail Wrong { why: "Nothing was done. The arguments have to be one JSON object." } }
+    v
+}
+
+/// The argument that has the first of these names that is there.
+fn one(given: std.json.Value, names: [str]) -> Option<std.json.Value> {
+    if given is .Object { keys, values } {
+        for n in names { for i in 0..keys.len() { if bare(keys[i]) == n && !values[i].is_null() { return .Some(values[i].clone()) } } }
+    }
+    .None
+}
+
+fn text(given: std.json.Value, tool: str, names: [str]) -> str fails { Wrong } {
+    let .Some(v) = one(given, names) else { fail Wrong { why: "Nothing was done. `$tool` needs `${names[0]}`." } }
+    v.as_str() ?? fail Wrong { why: "Nothing was done. `${names[0]}` has to be a string." }
+}
+
+fn path(given: std.json.Value, tool: str) -> str fails { Wrong } {
+    let p = text(given, tool, ["path", "filepath", "filename", "file", "absolutepath", "targetfile"])?
+    if p.is_empty() || p.contains("\0") { fail Wrong { why: "Nothing was done. `path` is empty, or has a zero byte in it." } }
+    if p == "~" || p.starts_with("~/") { fail Wrong { why: "Nothing was done. There is no ~ here. Name the path as seen from the project folder, such as src/main.c." } }
+    p
+}
+
+/// Many models write a number as a text, or as 5.0.
+fn number(given: std.json.Value, name: str, names: [str]) -> Option<u64> fails { Wrong } {
+    let .Some(v) = one(given, names) else { return .None }
+    if v.as_u64() is .Some(n) { return .Some(n) }
+    if v.as_f64() is .Some(f) && f >= 0.0 && f <= 1.0e9 { return .Some(f.to_u64()) }
+    if v.as_str() is .Some(s) {
+        let n: Option<u64> = try std.num.parse_u64(s.trim())
+        if n is .Some(_) { return n }
+    }
+    fail Wrong { why: "Nothing was done. `$name` has to be a whole number, 0 or more." }
+}
+
+/// The command, which some models give as a list of words.
+fn spoken(given: std.json.Value) -> str fails { Wrong } {
+    let names = ["command", "cmd", "script", "code", "commands"]
+    let .Some(v) = one(given, names) else { fail Wrong { why: "Nothing was run. `bash` needs `command`." } }
+    let .List(items) = v else { return text(given, "bash", names)? }
+    let words: Vec<str> = []
+    for i in 0..items.len() { words.push(items[i].as_str() ?? fail Wrong { why: "Nothing was run. `command` has to be a string." }) }
+    if words.len() == 3 && (words[1] == "-c" || words[1] == "-lc") && bare(words[0]).ends_with("sh") { return words[2].clone() }
+    std.text.join(words.map({ w => "'${w.replace("'", "'\\''")}'" }), " ")
+}
+
+/// A path that no program takes for an option.
+fn safe(path: str) -> str { if path.starts_with("-") { "./$path" } else { path.clone() } }
+
+/// What is said when a program did not come to a good end.
+fn fault(ran: hands.Ran, path: str) -> Option<Acted> {
+    match ran.end {
+        .Code(n) => if n == 0 { .None } else { .Some(no("$path: ${std.text.from_utf8_lossy(ran.err.bytes.view_of()).trim()}")) }
+        .Signal(n) => .Some(no("$path: ended by signal $n."))
+        .Late => .Some(no("$path: it took too long."))
+        .Stopped => .Some(Acted { ok: false, text: "$path: stopped.", stopped: true })
+    }
+}
+
+fn on_file(path: str, args: [str], most_bytes: u64, left: u64, go_on: () -> bool) -> hands.Ran needs { hands.Fence } fails { hands.Unfenced } {
+    let all: Vec<str> = ["-c", FILE_ONLY.clone(), "sh", safe(path)]
+    for a in args { all.push(a.clone()) }
+    all.push(safe(path))
+    hands.Fence.run(hands.Run { program: "/bin/sh", args: all, seconds: std.num.min(SOON, left), most_bytes }, go_on)?
+}
+
+fn read(path: str, from: u64, lines: u64, left: u64, most: u64, go_on: () -> bool) -> Acted needs { hands.Fence } fails { hands.Unfenced } {
+    // One line more than is shown, to know whether there is more.
+    let ran = on_file(path, ["sed", "-n", "-e", "$from,${from + lines}p", "-e", "${from + lines}q"], 4 * MOST_READ, left, go_on)?
+    if fault(ran, path) is .Some(a) { return a }
+    let whole = ran.out.left_out == 0
+    let got = if whole { ran.out.bytes.view_of() } else { ran.out.bytes.view_of()[0..ran.out.first] }
+    if std.bytes.count_byte(got, 0) > 0 { return no("$path is no text but a binary file. Look at it with bash, for example with file, strings or xxd.") }
+    if got.is_empty() { return if from == 1 { Acted { ok: true, text: "[The file is empty.]" } } else { no("The file has fewer than $from lines. Use a smaller `from`.") } }
+    let out = ""
+    let at: u64 = 0
+    let n = from
+    while at < got.len() && n < from + lines {
+        let start = at
+        let end = std.bytes.next_line(got, mut at)
+        // The end of this line was left out.
+        let broken = !whole && at == got.len()
+        if (broken || out.len() + (end - start) > most) && n > from { at = start; break }
+        let line = std.text.from_utf8_lossy(got[start..std.num.min(end, start + most)])
+        out.push("$n\t$line\n")
+        if broken || end - start > most { out.push("[Line $n goes on. See the rest of it with bash and cut -c.]\n") }
+        n += 1
+    }
+    if at < got.len() || !whole { out.push("[There is more. Read on from line $n.]\n") }
+    let first = std.bytes.find_byte(got, 0, got.len(), '\n')
+    if from == 1 && first > 0 && first < got.len() && got[first - 1] == '\r' { out.push("[Its lines end with \\r\\n. edit keeps that, write does not.]\n") }
+    Acted { ok: true, text: out }
+}
+
+fn write(path: str, content: [u8], left: u64, go_on: () -> bool) -> Acted needs { hands.Fence } fails { hands.Unfenced } {
+    let to = safe(path)
+    let folder = match try std.text.rfind(to, "/") { .Ok(0) => "/", .Ok(i) => to[0..i].clone(), .Err(_) => "." }
+    let ran = hands.Fence.run(hands.Run { program: "/bin/sh", args: ["-c", WRITE.clone(), "sh", to, folder, "${content.len()}"], input: content.to_vec(), seconds: std.num.min(SOON, left) }, go_on)?
+    if fault(ran, path) is .Some(a) {
+        if !(ran.end is .Code(_)) { a.text.push(" The file may be written only in part.") }
+        return a
+    }
+    Acted { ok: true, text: "Wrote $path, ${content.len()} bytes." }
+}
+
+fn edit(path: str, old: str, new: str, left: u64, go_on: () -> bool) -> Acted needs { hands.Fence } fails { hands.Unfenced } {
+    if old.is_empty() { return no("`old` is empty. Use write to make a new file.") }
+    if old == new { return no("`old` and `new` are the same. Nothing was changed.") }
+    let ran = on_file(path, ["/bin/cat"], MOST_EDITED, left, go_on)?
+    if fault(ran, path) is .Some(a) { return a }
+    if ran.out.left_out > 0 { return no("$path is too large for edit. Change it with bash, for example with sed.") }
+    let had = ran.out.bytes.view_of()
+    if (try std.bytes.validate_utf8(had)) is .Err(_) { return no("$path is no UTF-8 text, so edit leaves it alone.") }
+    // Lines are shown without \r, so the model does not know which line ends the file has.
+    let first = std.bytes.find_byte(had, 0, had.len(), '\n')
+    let windows = first > 0 && first < had.len() && had[first - 1] == '\r'
+    for w in [windows, !windows] {
+        let piece = std.bytes.of_str(with_ends(old, w))
+        let places = found(had, piece.view_of())
+        if places.is_empty() { continue }
+        if places.len() > 1 { return no("`old` is in $path ${places.len()} times, first at lines ${line_of(had, places[0])} and ${line_of(had, places[1])}. Nothing was changed. Put more of the lines around the right one into `old`.") }
+        let out = std.bytes.Bytes.with_capacity(had.len() + new.len())
+        out.push_bytes(had[0..places[0]])
+        out.push_str(with_ends(new, w))
+        out.push_bytes(had[places[0] + piece.len()..had.len()])
+        let done = write(path, out.view_of(), left, go_on)?
+        return if done.ok { Acted { ok: true, text: "Changed $path at line ${line_of(had, places[0])}." } } else { done }
+    }
+    no(match nearly(had, std.bytes.of_str(old).view_of()) {
+        .Some(n) => "`old` is not in $path, but at line $n there is the same with other white space. Nothing was changed. Read those lines and copy them exactly."
+        .None => "`old` is not in $path. Nothing was changed. Read the file again, and copy the piece exactly and without the line numbers."
+    })
+}
+
+fn with_ends(s: str, windows: bool) -> str {
+    let plain = s.replace("\r\n", "\n")
+    if windows { plain.replace("\n", "\r\n") } else { plain }
+}
+
+/// Every place where it is, also where one reaches into the next: then nobody knows which is meant.
+fn found(all: [u8], piece: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at: u64 = 0
+    loop {
+        let i = std.bytes.find(all, at, all.len(), piece)
+        if i == all.len() { return out }
+        out.push(i)
+        at = i + 1
+    }
+}
+
+fn line_of(all: [u8], at: u64) -> u64 { 1 + std.bytes.count_byte(all[0..at], '\n') }
+
+/// The line where it would be, if white space did not count.
+fn nearly(all: [u8], piece: [u8]) -> Option<u64> {
+    let (dense, places) = without_space(all)
+    let (wanted, _) = without_space(piece)
+    if wanted.is_empty() { return .None }
+    let i = std.bytes.find(dense.view_of(), 0, dense.len(), wanted.view_of())
+    if i == dense.len() { .None } else { .Some(line_of(all, places[i])) }
+}
+
+fn without_space(all: [u8]) -> (Vec<u8>, Vec<u64>) {
+    let out: Vec<u8> = []
+    let places: Vec<u64> = []
+    for i in 0..all.len() { if !std.text.is_ascii_space(all[i]) { out.push(all[i]); places.push(i) } }
+    (out, places)
+}
+
+fn bash(command: str, seconds: u64, left: u64, most_bytes: u64, go_on: () -> bool) -> Acted needs { hands.Fence } fails { hands.Unfenced } {
+    let most = std.num.min(seconds, left)
+    let ran = hands.Fence.run(hands.Run { program: "/bin/sh", args: ["-c", BASH.clone(), "sh", command.clone()], seconds: most, most_bytes }, go_on)?
+    let out = said(ran.out)
+    let err = said(ran.err)
+    if !err.is_empty() {
+        if !out.is_empty() { out.push("\n[Its error output:]\n") }
+        out.push(err)
+    }
+    let end = match ran.end {
+        .Code(n) => if n > 0 { "[Exit code $n]" } else if out.is_empty() { "[It wrote nothing.]" } else { "" }
+        .Signal(n) => "[Ended by signal $n]"
+        .Late => if most < seconds { "[Ended after $most seconds, because the time for the whole job is over]" } else { "[Ended after $most seconds. If it needs longer, say so with `seconds`.]" }
+        .Stopped => "[Stopped]"
+    }
+    if !out.is_empty() && !end.is_empty() { out.push("\n") }
+    out.push(end)
+    Acted { ok: ran.end == .Code(0), text: out, stopped: ran.end == .Stopped }
+}
+
+/// What was heard, with a word in the place of what was left out.
+fn said(h: hands.Heard) -> str {
+    let all = h.bytes.view_of()
+    let first = if h.left_out == 0 { all.len() } else { h.first }
+    let out = std.text.from_utf8_lossy(all[0..first])
+    if h.left_out > 0 {
+        out.push("\n[${h.left_out} bytes are left out here. To see them, send the output to a file and look at it with grep, head or tail.]\n")
+        out.push(std.text.from_utf8_lossy(all[first..all.len()]))
+    }
+    out.trim_end()
+}

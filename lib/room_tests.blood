@@ -1,0 +1,172 @@
+/// Making room, with a model that sums up in a few words, or cannot.
+namespace hands.room_tests
+
+/// What it is asked to sum up is in the summary, so that a test can see it.
+priv layer Sums(answer: str): hands.Model {
+    fn ask(words: [hands.Word], tools: [hands.Tool], most: u64, on: (str) -> bool) -> hands.Answer fails { hands.Trouble } {
+        if !on("") { fail .Stopped }
+        if answer == "full" { fail .Full }
+        if answer == "silent" { fail .Silent }
+        assert tools.is_empty() && words.len() == 2 && words[0] is .Rules(_)
+        assert hands.room.Space { window: 8_000 }.count(words, []) + most <= 8_000
+        let .You(story) = words[1] else { fail .Odd }
+        assert std.text.count(story, TASK) == 1 || story.contains("qqq")
+        let tail = if answer == "echo" { story[story.floor_char_boundary(story.len() - std.num.min(story.len(), 400))..story.len()].clone() } else { answer.clone() }
+        hands.Answer { text: tail, read: .Some(100), wrote: .Some(10) }
+    }
+    fn window() -> Option<u64> { .None }
+}
+
+const TASK: str = "Mend the nest of Heron."
+
+fn space() -> hands.room.Space { hands.room.Space { window: 8_000 } }
+
+fn call(id: str, args: str) -> hands.Call { hands.Call { id: id.clone(), tool: "write", args: args.clone() } }
+
+/// `n` rounds of a thought, a call and its result.
+fn talk(n: u64, thought: u64, args: u64, result: u64) -> hands.room.Talk {
+    let words = [hands.Word.Rules("the rules"), hands.Word.You(TASK.clone())].to_vec()
+    for i in 0..n {
+        words.push(.Said { text: "step $i", thought: std.text.repeat("t", thought), calls: [call("c$i", "{\"path\":\"f$i\",\"content\":\"${std.text.repeat("a", args)}\"}")] })
+        words.push(.Result { id: "c$i", tool: "write", text: "r$i ${std.text.repeat("r", result)}" })
+    }
+    hands.room.Talk { words, task: TASK.clone(), at: 1 }
+}
+
+fn sound(words: [hands.Word]) -> bool { hands.work_tests.sound(words) }
+
+fn fit(mut t: hands.room.Talk, s: hands.room.Space) -> std.Result<hands.room.Fitted, hands.Trouble> needs { hands.Model } { try hands.room.fit(mut t, s, [], std.u64.MAX, |_: str| -> bool { true }) }
+
+test "a conversation that fits is left alone" {
+    provide { Sums("x") } {
+        let t = talk(4, 300, 300, 300)
+        let before = t.words.clone()
+        let .Ok(f) = fit(mut t, space()) else { assert false; return }
+        assert f.from == f.to && f.asks == 0 && t.words == before
+    }
+}
+
+test "older thoughts go first, and the newest stay" {
+    provide { Sums("x") } {
+        let t = talk(10, 1_800, 20, 20)
+        let .Ok(f) = fit(mut t, space()) else { assert false; return }
+        assert f.to < 4_000 && f.asks == 0 && sound(t.words) && t.words.len() == 22
+        assert t.words[2] is .Said { thought, .. } && thought.is_empty() && t.words[20] is .Said { thought: last, .. } && last.len() == 1_800
+    }
+}
+
+test "then older results and long arguments are cut by rule, and nothing is summed up" {
+    provide { Sums("x") } {
+        let t = talk(12, 0, 700, 700)
+        let .Ok(f) = fit(mut t, space()) else { assert false; return }
+        assert f.asks == 0 && f.to <= 4_000 && sound(t.words) && t.words.len() == 26
+        assert t.words[3] is .Result { text, .. } && text.contains("left out") && text.len() < 100
+        assert t.words[2] is .Said { calls, .. } && calls[0].args.contains("\"path\":\"f0\"") && calls[0].args.contains("left out")
+        assert t.words[25] is .Result { text: last, .. } && last.len() > 700
+        // It does not have to be done again at the next step.
+        let .Ok(g) = fit(mut t, space()) else { assert false; return }
+        assert g.from == g.to
+    }
+}
+
+test "at last the model sums up, and the rules, the task and the newest steps stay as they are" {
+    provide { Sums("echo") } {
+        let t = talk(120, 0, 100, 100)
+        let .Ok(f) = fit(mut t, space()) else { assert false; return }
+        assert f.asks == 1 && f.tokens == 110 && f.to <= 4_000 && sound(t.words) && t.at == 1
+        assert t.words[0] == .Rules("the rules") && t.words[2] is .Said { .. }
+        assert t.words[1] is .You(text) && text.starts_with("$TASK\n\n") && text.contains("It gave: r")
+        assert t.words[t.words.len() - 1] is .Result { id, .. } && id == "c119"
+        // Later the first summary is summed up with the rest, and the task is still there once.
+        for i in 0..120 { t.words.push(.Said { text: "more $i", thought: "", calls: [] }); t.words.push(.You(std.text.repeat("y", 100))) }
+        assert fit(mut t, space()) is .Ok(g) && g.asks == 1
+        assert t.words[1] is .You(again) && std.text.count(again, TASK) == 1 && std.text.count(again, "in short:") == 1
+    }
+}
+
+test "the last step stays with its call, even when it is large" {
+    provide { Sums("x") } {
+        let t = talk(120, 0, 100, 100)
+        t.words.pop()?
+        t.words.push(.Result { id: "c119", tool: "write", text: std.text.repeat("r", 50_000) })
+        assert fit(mut t, space()) is .Ok(f) && f.asks == 1 && f.to <= 4_000 && sound(t.words)
+        assert t.words.len() == 4 && t.words[2] is .Said { text, .. } && text == "step 119"
+    }
+}
+
+test "what was said before the task is summed up, and the task stays word for word" {
+    provide { Sums("nothing much") } {
+        let t = talk(60, 0, 200, 200)
+        t.words.push(.Said { text: "done", thought: "", calls: [] })
+        t.words.push(.You("Now paint it."))
+        t.task = "Now paint it."
+        t.at = t.words.len() - 1
+        assert fit(mut t, space()) is .Ok(f) && f.asks == 1
+        assert t.words.len() == 2 && t.words[1] is .You(text) && text.starts_with("Now paint it.\n\n") && text.ends_with("nothing much")
+    }
+}
+
+test "without a summary it goes on without the older steps, and it stops when it is told to" {
+    for how in ["full", " "] {
+        provide { Sums(how) } {
+            let t = talk(120, 0, 100, 100)
+            assert fit(mut t, space()) is .Ok(f) && f.to <= 4_000 && sound(t.words) && t.words[1] is .You(text) && text.contains("no longer known")
+        }
+    }
+    // A summary that could cost more than is left is not asked for.
+    provide { Sums("silent") } {
+        let t = talk(120, 0, 100, 100)
+        assert (try hands.room.fit(mut t, space(), [], 100, |_: str| -> bool { true })) is .Ok(f) && f.asks == 0 && f.to <= 4_000 && sound(t.words) && t.words[1] is .You(text) && text.contains("no longer known")
+    }
+    provide { Sums("silent") } { assert fit(mut talk(120, 0, 100, 100), space()) == .Err(.Silent) }
+    provide { Sums("x") } { assert (try hands.room.fit(mut talk(120, 0, 100, 100), space(), [], std.u64.MAX, |_: str| -> bool { false })) == .Err(.Stopped) }
+}
+
+test "one huge result, one huge call or many at once cannot break it" {
+    provide { Sums("x") } {
+        for (n, thought, args, result) in [(1u64, 0u64, 0u64, 900_000u64), (1, 0, 900_000, 0), (1, 900_000, 0, 0), (3, 0, 0, 60_000), (2, 9_000, 9_000, 9_000)] {
+            let t = talk(n, thought, args, result)
+            assert fit(mut t, space()) is .Ok(f) && f.to <= 4_000 && sound(t.words) && t.words[1] is .You(text) && text.starts_with(TASK)
+        }
+        // One answer with many calls.
+        let t = talk(0, 0, 0, 0)
+        let calls: Vec<hands.Call> = []
+        for i in 0..16 { calls.push(call("c$i", "{}")) }
+        t.words.push(.Said { text: "", thought: "", calls })
+        for i in 0..16 { t.words.push(.Result { id: "c$i", tool: "read", text: std.text.repeat("é", 20_000) }) }
+        assert fit(mut t, space()) is .Ok(f) && f.to <= 4_000 && sound(t.words)
+    }
+}
+
+test "a task that is itself too long does no harm" {
+    provide { Sums("x") } {
+        let t = talk(2, 0, 10, 10)
+        t.task = std.text.repeat("q", 60_000)
+        t.words[1] = .You(t.task.clone())
+        assert fit(mut t, space()) is .Ok(_) && t.words[1] is .You(text) && text.starts_with(t.task) && sound(t.words)
+    }
+}
+
+test "the server's own count corrects the reckoning, but only upwards" {
+    let t = talk(3, 0, 100, 100)
+    let s = hands.room.Space.of(.Some(10_000))
+    let n = s.count(t.words, [])
+    assert n >= 3 * (200 + 100) / 4
+    s.learn(t.words, [], n * 2)
+    assert s.count(t.words, []) >= 2 * n - 2
+    s.learn(t.words, [], 1)
+    assert s.count(t.words, []) == n
+    s.learn(t.words, [], 18_446_744_073_709_551_615)
+    assert s.count(t.words, []) <= 3 * n
+}
+
+test "the window is known, or guessed, and leaves room for the answer" {
+    assert hands.room.Space.of(.None).window == 32_768 && hands.room.Space.of(.Some(0)).window == 32_768
+    assert hands.room.Space.of(.None).most(0) == 8_192 && hands.room.Space.of(.Some(1_000_000)).most(0) == 16_384 && hands.room.Space.of(.Some(1)).most(9) == 1
+    // What is read and what is written fit in it together.
+    assert hands.room.Space.of(.None).most(26_000) == 6_768 && hands.room.Space.of(.None).most(40_000) == 256
+    let t = talk(3, 0, 100, 100)
+    let s = hands.room.Space.of(.Some(18_446_744_073_709_551_615))
+    s.shrink(t.words, [])
+    assert s.window < s.count(t.words, [])
+}
