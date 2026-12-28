@@ -274,7 +274,7 @@ fn listen(ch: std.sync.Channel<Part>, taken: [str], may_call: bool, patience: u6
         match ch.recv_timeout(LOOK_MS * 1_000_000) {
             .Ok(part) => {
                 since = std.sys.Clock.now()
-                match move part {
+                match part {
                     .Head(n) => status = n
                     .Bytes(b) => if status == 200 { ear.hear(b)? } else { ear.raw.push_bytes(b) }
                     .Lost(why) => fail Miss { why: why.clone(), again: why == .Silent }
