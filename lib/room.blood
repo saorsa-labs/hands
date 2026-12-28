@@ -81,7 +81,7 @@ fn reckon(words: [hands.Word], tools: [hands.Tool]) -> u64 {
 /// Makes room when seven tenths of the window are taken, and then until half of it is free, so that it is seldom needed.
 /// No call loses its result, and the rules and the task stay as they are. `on` is heard while the model sums up, which it
 /// only does while more tokens are `left` than that could take.
-pub fn fit(mut t: Talk, s: Space, tools: [hands.Tool], left: u64, on: (str) -> bool) -> Fitted needs { hands.Model } fails { hands.Trouble } {
+pub fn fit(mut t: Talk, s: Space, tools: [hands.Tool], think: hands.Think, left: u64, on: (str) -> bool) -> Fitted needs { hands.Model } fails { hands.Trouble } {
     let from = s.count(t.words, tools)
     let out = Fitted { from, to: from }
     if from <= s.window * 7 / 10 { return out }
@@ -99,7 +99,7 @@ pub fn fit(mut t: Talk, s: Space, tools: [hands.Tool], left: u64, on: (str) -> b
         for i in 1..cut { if i != t.at { spare += weight(t.words[i]) } }
         if spare > s.window / 10 {
             let ask = left > s.window
-            let a = if ask { sum_up(t, cut, s, on)? } else { (FORGOTTEN.clone(), 0u64) }
+            let a = if ask { sum_up(t, cut, s, think, on)? } else { (FORGOTTEN.clone(), 0u64) }
             out.asks = if ask { 1 } else { 0 }
             out.tokens = a.1
             let words = [t.words[0].clone(), hands.Word.You("${t.task}\n\n$SO_FAR\n${a.0}")].to_vec()
@@ -180,7 +180,7 @@ pub fn short(s: str, keep: u64) -> str {
 }
 
 /// What the model says of the words before `cut`, and how many tokens that took.
-fn sum_up(t: Talk, cut: u64, s: Space, on: (str) -> bool) -> (str, u64) needs { hands.Model } fails { hands.Trouble } {
+fn sum_up(t: Talk, cut: u64, s: Space, think: hands.Think, on: (str) -> bool) -> (str, u64) needs { hands.Model } fails { hands.Trouble } {
     let story = ""
     for i in 1..cut {
         match t.words[i] {
@@ -198,7 +198,8 @@ fn sum_up(t: Talk, cut: u64, s: Space, on: (str) -> bool) -> (str, u64) needs { 
     }
     let ask = [hands.Word.Rules(SUM_UP.clone()), hands.Word.You("The task:\n${short(t.task, s.bytes(s.window / 10))}\n\nThe work so far:\n${short(story, s.bytes(s.window / 2))}")]
     let most = std.num.clamp(s.window / 8, 1, 4_096)
-    let a = try { hands.Model.ask(ask, [], most, on)? } catch {
+    let a = try { hands.Model.ask(ask, [], think, std.u64.MAX, most, on)? } catch {
+        hands.Trouble.Refused { status: 400 | 422, .. } if think != .Free => return sum_up(t, cut, s, .Free, on)?
         // Then it has to do without. The next question shows whether the model is there at all.
         hands.Trouble.Full | hands.Trouble.Odd | hands.Trouble.Refused { .. } => return (FORGOTTEN.clone(), s.count(ask, []))
         e => fail e

@@ -3,17 +3,19 @@ namespace hands.work_tests
 
 /// Says the next of `lines` each time. A line is one of these:
 /// `ask C|C` calls bash with each of the commands, `raw TOOL ARGS` calls just that, `cut C` breaks off in a call,
-/// `long` breaks off in its text, `trouble NAME` fails, `slow` waits until it is told to stop, and all else is said.
+/// `long` breaks off in its text, `think` says how much it may think, `trouble NAME` fails,
+/// `muse` thinks well and calls bash, `glance` does so with hardly a thought, `brood` thinks until it is broken off,
+/// `slow` waits until it is told to stop, and all else is said.
 /// `load C` calls like `ask`, and from then on the server says that it holds 4,096 tokens.
 /// It holds `holds` bytes, and finds a longer conversation too long.
 priv layer Says(lines: Vec<str>, holds: u64): hands.Model needs { std.sys.Fs, std.sys.Clock } {
-    fn ask(words: [hands.Word], tools: [hands.Tool], most: u64, on: (str) -> bool) -> hands.Answer fails { hands.Trouble } {
+    fn ask(words: [hands.Word], tools: [hands.Tool], think: hands.Think, patience: u64, most: u64, on: (str) -> bool) -> hands.Answer fails { hands.Trouble } {
         let bytes: u64 = 0
         for w in words { bytes += "$w".len() }
         if bytes > holds { fail .Full }
         if tools.is_empty() { return hands.Answer { text: "It went well so far." } }
         let n = count("/asked")
-        let line = if n <= lines.len() { lines[n - 1].clone() } else { "at the end" }
+        let line = if n <= lines.len() { lines[n - 1].clone() } else if words[words.len() - 1] is .You(q) && q.starts_with("Before this ends") { "All is done." } else { "at the end" }
         let rest = line[std.num.min((line.find(" ") ?? 0) + 1, line.len())..line.len()].clone()
         if line.starts_with("load ") { let _ = count("/loaded") }
         if line.starts_with("ask ") || line.starts_with("cut ") || line.starts_with("load ") {
@@ -27,6 +29,9 @@ priv layer Says(lines: Vec<str>, holds: u64): hands.Model needs { std.sys.Fs, st
         }
         match line {
             "long" => hands.Answer { text: "and then", cut: true }
+            "think" => hands.Answer { text: match think { .Off => "none", .Low => "low", .Once | .Free => "as it likes" } }
+            "muse" | "glance" => hands.Answer { thought: if line == "muse" { "hm ".repeat(300) } else { "hm" }, calls: [hands.Call { id: "m$n", tool: "bash", args: "{\"command\":\"next\"}" }] }
+            "brood" => hands.Answer { thought: "$patience ${"tick ".repeat(patience / 5)}tock", cut: true }
             "trouble Full" => fail .Full
             "trouble Silent" => fail .Silent
             "trouble Odd" => fail .Odd
@@ -46,6 +51,9 @@ priv layer Says(lines: Vec<str>, holds: u64): hands.Model needs { std.sys.Fs, st
 /// until it is told to stop, and `outside` cannot be fenced in. All that ran is in `/ran`.
 priv layer Pretends: hands.Fence needs { std.sys.Fs } {
     fn run(r: hands.Run, go_on: () -> bool) -> hands.Ran fails { hands.Unfenced } {
+        // The first look at the place is no command of the model's.
+        if r.args[1].starts_with("most=") && r.args.contains("nest.txt") { return hands.Ran { end: .Code(0), out: hands.Heard { bytes: std.bytes.of_str("./a.txt\n./nest.txt\n\n4 4 ./nest.txt\negg\n\0./nest.txt\n5 5 ./a.txt\nkeys\n\0./a.txt\n"), first: 90 } } }
+        if r.args[1].starts_with("most=") { return hands.Ran { end: .Code(0), out: hands.Heard { bytes: std.bytes.of_str("./a.txt\n\n"), first: 9 } } }
         let c = r.args[r.args.len() - 1].clone()
         let _ = try std.sys.write_text("/ran", "${std.sys.Fs.read_text("/ran") ?? ""}$c;")
         if c == "outside" { fail hands.Unfenced { why: "no fence here" } }
@@ -66,7 +74,7 @@ fn count(path: str) -> u64 needs { std.sys.Fs } {
 
 fn ran() -> str needs { std.sys.Fs } { std.sys.Fs.read_text("/ran") ?? "" }
 
-fn job() -> hands.Job { hands.Job { task: "Mend the nest." } }
+fn job() -> hands.Job { hands.Job { task: "Mend the nest.", think: .Low } }
 
 fn yes(j: hands.Job) -> hands.Finished needs { hands.Model, hands.Fence, std.sys.Clock } {
     hands.work.work(j, |_: hands.Call| -> hands.Verdict { .Yes }, |_: hands.Event| -> bool { true })
@@ -106,20 +114,30 @@ test "it asks, does, hears and ends, and tells what happens in its order" {
         let f = hands.work.work(hands.Job { rules: "Be kind to Osprey.", ..job() }, |c: hands.Call| -> hands.Verdict { asked.push("${c.tool} ${c.id}"); .Yes }, |e: hands.Event| -> bool { seen.push(match e { .Doing(c) => "doing ${c.id}", .Did { id, ok, text, .. } => "did $id $ok $text", .Saying(t) => "saying $t", .Said(t) => "said $t", _ => "?" }); true })
         assert f.close == .Done("All is mended.") && ran() == "echo one;next;"
         assert asked == ["bash n0", "bash n1"] && seen == ["doing n0", "did n0 true one", "doing n1", "did n1 true 1", "saying All is mended.", "said All is mended."]
-        assert f.words.len() == 6 && sound(f.words) && f.words[0] is .Rules(r) && r.ends_with("Be kind to Osprey.") && std.text.count(r, " ") < 270
-        assert f.words[1] == .You("Mend the nest.") && f.words[2] is .Said { calls, .. } && calls[0].tool == "bash"
-        assert f.used.asks == 2 && f.used.tokens > 110
+        assert f.words.len() == 6 && sound(f.words) && f.words[0] is .Rules(r) && r.ends_with("Be kind to Osprey.") && !r.contains("nest")
+        assert f.words[1] is .You(first) && first.starts_with("Mend the nest.\n\nIn the project folder:\n\na.txt") && f.words[2] is .Said { calls, .. } && calls[0].tool == "bash"
+        assert f.used.asks == 3 && f.used.tokens > 110
     }
 }
 
 test "what is said can be gone on from, also when it was broken off" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, Says(["ask next", "Mended.", "Painted."], BIG), Pretends } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Says(["ask next", "Mended.", "all is done", "Painted."], BIG), Pretends } {
         let f = yes(job())
         let g = yes(hands.Job { task: "Paint it.", before: f.words.clone(), ..job() })
         assert g.close == .Done("Painted.") && sound(g.words) && g.words.filter({ w => w is .Rules(_) }).len() == 1
-        assert g.words[5] == .You("Paint it.") && g.words[4] is .Said { text, thought, .. } && text == "Mended." && thought.is_empty()
+        assert g.words[5] is .You(second) && second.starts_with("Paint it.") && g.words[4] is .Said { text, thought, .. } && text == "Mended." && thought.is_empty()
         let h = yes(hands.Job { before: [.You("Hello?")], ..job() })
-        assert h.words[2] is .Said { .. } && h.words[3] == .You("Mend the nest.")
+        assert h.words[2] is .Said { .. } && h.words[3] is .You(third) && third.starts_with("Mend the nest.")
+    }
+}
+
+test "what is shown before it asks can be refused, and is told like the rest" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Says(["Mended."], BIG), Pretends } {
+        let seen: Vec<str> = []
+        let f = hands.work.work(hands.Job { task: "Mend nest.txt." }, |c: hands.Call| -> hands.Verdict { if c.args.contains("a.txt") { .No("private") } else { .Yes } }, |e: hands.Event| -> bool { seen.push(match e { .Doing(c) => "doing ${c.args}", .Did { ok, text, .. } => "did $ok $text", _ => "" }); true })
+        assert f.close == .Done("Mended.") && sound(f.words) && !"${f.words}".contains("keys") && result(f, 0) == "1\tegg\n"
+        assert seen[0] == "doing {\"path\":\"nest.txt\"}" && seen[1] == "did true 1\tegg\n"
+        assert !"${yes(hands.Job { task: "Mend nest.txt.", kit: .Shell }).words}".contains("1\tegg")
     }
 }
 
@@ -187,6 +205,87 @@ test "done is not done until the check succeeds" {
     }
 }
 
+test "after changes with nothing run the check speaks, but does not end the job" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Says(["raw write {\"path\":\"a\",\"content\":\"b\"}", "Done."], BIG), Pretends } {
+        let f = yes(hands.Job { check: "echo right", ..job() })
+        assert f.close == .Done("Done.") && f.used.asks == 2 && result(f, 0).contains("The check succeeds now")
+    }
+}
+
+test "a thought without end is broken off, and it goes on from there with more patience" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Says(["brood", "brood", "", "Here I am."], BIG), Pretends } {
+        let f = yes(job())
+        assert f.close == .Done("Here I am.") && f.used.asks == 4 && sound(f.words)
+        assert f.words[2] is .Said { text, thought, .. } && text.ends_with("tick tock") && text.len() < 2_100 && thought.is_empty()
+    }
+}
+
+test "it is asked once whether it is sure, when it has done something that nothing tests" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Says(["ask next", "Mended.", "all is done"], BIG), Pretends } {
+        let f = yes(job())
+        assert f.close == .Done("Mended.") && f.used.asks == 3 && sound(f.words) && f.words[f.words.len() - 1] is .Said { text, .. } && text == "Mended."
+    }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Says(["ask next", "Mended.", "ask next", "Mended, the twigs too."], BIG), Pretends } { assert yes(job()).close == .Done("Mended, the twigs too.") && ran() == "next;next;" }
+    // It may also find that something is missing, and say so.
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Says(["ask next", "Mended.", "The rim is not done."], BIG), Pretends } { assert yes(job()).close == .Done("The rim is not done.") }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Says(["ask next", "Mended.", "Done, except the rim."], BIG), Pretends } { assert yes(job()).close == .Done("Done, except the rim.") }
+    // To say nothing is not to be sure, but it does not undo what was said either.
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Says(["ask next", "Mended.", "", "ask next", "Now it is."], BIG), Pretends } { assert yes(job()).close == .Done("Now it is.") }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Says(["ask next", "Mended.", "", ""], BIG), Pretends } { assert yes(job()).close == .Done("Mended.") }
+    // Not when it was only asked something, when there is a check, or when it may ask no more.
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Says(["It is a heron."], BIG), Pretends } { assert yes(job()).used.asks == 1 }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Says(["ask next", "Mended."], BIG), Pretends } { assert yes(hands.Job { check: "next", ..job() }).used.asks == 2 }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Says(["ask next", "Mended."], BIG), Pretends } { assert yes(hands.Job { limits: hands.Limits { asks: 2 }, ..job() }).close == .Done("Mended.") }
+}
+
+test "it thinks well once, when it knows what there is to know, and then acts" {
+    let once = hands.Job { think: .Once, ..job() }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Says(["glance", "think"], BIG), Pretends } { assert yes(once).close == .Done("as it likes") }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Says(["glance", "muse", "think"], BIG), Pretends } {
+        let f = yes(once)
+        assert f.close == .Done("low") && f.used.asks == 3
+    }
+    // What it thinks before it has read anything does not count.
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Says(["muse", "think"], BIG), Pretends } { assert yes(once).close == .Done("as it likes") }
+    // Once it changes a file it has made up its mind, however little it thought.
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Says(["raw write {\"path\":\"a\",\"content\":\"b\"}", "think"], BIG), Pretends } { assert yes(once).close == .Done("low") }
+    // By another name it is the same tool.
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Says(["raw write_file {\"path\":\"a\",\"content\":\"b\"}", "think"], BIG), Pretends } { assert yes(once).close == .Done("low") }
+    // A later thought that does not end is broken off, and sooner. The model says here how long it was given.
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Says(["glance", "muse", "brood", "think"], BIG), Pretends } {
+        let f = yes(once)
+        assert f.words.any({ x => x is .Said { text, .. } && text.starts_with("What I thought so far") }) && f.used.asks == 4 && f.words.any({ x => x is .Said { text, .. } && text.len() < 2_100 && text.ends_with("tick tock") })
+    }
+    // A thought that does not end is broken off here too, only later.
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Says(["brood", "think"], BIG), Pretends } {
+        let f = yes(once)
+        assert f.close == .Done("low") && f.words[2] is .Said { text, .. } && text.ends_with("tick tock")
+    }
+    // A server that knows no word for little is not asked for it again.
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Says(["glance", "muse", "trouble 400", "muse", "think"], BIG), Pretends } { assert yes(once).close == .Done("as it likes") }
+}
+
+test "a model that only thinks in circles is stuck" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Says(["brood", "brood", "brood", "brood", "brood", "Here."], BIG), Pretends } {
+        let f = yes(hands.Job { think: .Once, ..job() })
+        assert f.close == .Stuck && f.used.asks == 5
+    }
+}
+
+test "a check that went well is not made again when nothing was done since" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Says(["raw write {\"path\":\"a\",\"content\":\"b\"}", "Done."], BIG), Pretends } {
+        assert yes(hands.Job { check: "next", ..job() }).close == .Done("Done.") && std.text.count(ran(), "next;") == 1
+    }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Says(["raw write {\"path\":\"a\",\"content\":\"b\"}", "ask echo more", "Done."], BIG), Pretends } {
+        assert yes(hands.Job { check: "next", ..job() }).close == .Done("Done.") && std.text.count(ran(), "next;") == 2
+    }
+}
+
+test "only what speaks of tests counts as tested" {
+    for t in ["./test_boat.py", "Run the tests.", "./src/BoatTest.java", "./a.test.js", "test"] { assert hands.work.tested(t) }
+    for t in ["./latest.txt", "The greatest boat", "", "./contest.md", "Read the testimony."] { assert !hands.work.tested(t) }
+}
+
 test "a model that says nothing is asked once more" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, Says(["", "Here I am."], BIG), Pretends } {
         let f = yes(job())
@@ -220,7 +319,10 @@ test "one answer that went wrong does not end the work" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, Says(["ask next", "trouble Odd", "Fine."], BIG), Pretends } { assert yes(job()).close == .Done("Fine.") }
     provide { std.sys.MemFs, std.sys.Clock.Fixed, Says(["trouble Odd", "trouble Odd", "Fine."], BIG), Pretends } { assert yes(job()).close == .Trouble(.Odd) }
     provide { std.sys.MemFs, std.sys.Clock.Fixed, Says(["trouble 500", "trouble 500", "trouble 500", "Fine."], BIG), Pretends } { assert yes(job()).close == .Done("Fine.") }
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, Says(["trouble 400", "Fine."], BIG), Pretends } { assert yes(job()).close is .Trouble(.Refused { .. }) }
+    // It may only have refused to be told how much to think.
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Says(["trouble 400", "ask next", "think"], BIG), Pretends } { assert yes(job()).close == .Done("as it likes") }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Says(["trouble 400", "trouble 400", "Fine."], BIG), Pretends } { assert yes(job()).close is .Trouble(.Refused { .. }) }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Says(["trouble 400", "Fine."], BIG), Pretends } { assert yes(hands.Job { think: .Free, ..job() }).close is .Trouble(.Refused { .. }) }
 }
 
 test "a server that only says how much it holds once the model is loaded is asked again" {

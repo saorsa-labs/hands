@@ -5,10 +5,10 @@ fn call(id: str) -> hands.Call { hands.Call { id: id.clone(), tool: "bash", args
 fn ended(close: hands.Close, words: Vec<hands.Word>) -> hands.Finished { hands.Finished { close: close.clone(), used: hands.Used { ms: 5, asks: 2, tokens: 70 }, words: words.clone() } }
 
 test "what was typed is read, and nothing in it is guessed" {
-    let w = hands_cli.wish.read(["--at", "http://127.0.0.1:8080", "--kit", "shell", "--minutes", "2", "--asks", "7", "--tokens", "9", "--window", "32768", "--around", "--check", "--strange"]) ?? hands_cli.wish.Wish {}
-    assert w.at == "http://127.0.0.1:8080" && w.kit == .Shell && w.around && w.project == "." && w.check == "--strange"
+    let w = hands_cli.wish.read(["--at", "http://127.0.0.1:8080", "--kit", "shell", "--minutes", "2", "--asks", "7", "--tokens", "9", "--window", "32768", "--around", "--check", "--strange", "--think", "none"]) ?? hands_cli.wish.Wish {}
+    assert w.at == "http://127.0.0.1:8080" && w.kit == .Shell && w.think == .Off && w.around && w.project == "." && w.check == "--strange"
     assert w.limits == hands.Limits { ms: 120_000, asks: 7, tokens: .Some(9) } && w.window == .Some(32_768)
-    let bad: Vec<Vec<str>> = [[], ["--model", "m"], ["--at"], ["--at", ""], ["--at", "x", "--kit", "all"], ["--at", "x", "--asks", "0"], ["--at", "x", "--asks", "-1"], ["--at", "x", "--minutes", "99999999999999999999"], ["--at", "x", "--minutes", "18446744073709551615"], ["--at", "x", "--projects", "y"], ["--at", "x", "task"]]
+    let bad: Vec<Vec<str>> = [[], ["--model", "m"], ["--at"], ["--at", ""], ["--at", "x", "--kit", "all"], ["--at", "x", "--think", "much"], ["--at", "x", "--asks", "0"], ["--at", "x", "--asks", "-1"], ["--at", "x", "--minutes", "99999999999999999999"], ["--at", "x", "--minutes", "18446744073709551615"], ["--at", "x", "--projects", "y"], ["--at", "x", "task"]]
     for b in bad { assert hands_cli.wish.read(b).is_none() }
 }
 

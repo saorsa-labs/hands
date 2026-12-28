@@ -1,0 +1,137 @@
+/// What the model is shown of the project before it asks: what is there, and what stands in it when that is little. Every
+/// model would ask for this first, and each request it need not make saves more than the reading costs.
+namespace hands.place
+
+/// So many bytes of files at most, and never more than an eighth of what the model holds.
+const MOST: u64 = 16_000
+/// So many names. LOOK has the same number, also for how many files may all be shown.
+const NAMES: u64 = 60
+/// So many words of the task are looked for among the files.
+const WORDS: u64 = 12
+
+/// First come the names and an empty line. After it each file has a line with how many bytes of it follow, how many it has,
+/// and its path; then the bytes; then a zero, the path again and a line end, so that it shows when a file was not as long
+/// as it had been a moment before. `$1` is how many bytes there may be, and the rest are words of the task.
+/// First the files that have changed since the last such look, and those that the task names, while they fit. The first
+/// time then all others, or none of them: a choice would be a guess. Of a file that is too large for that, the first lines
+/// are shown, which tell what it is like. What is hidden or made by programs is left out, and so is what sounds like a
+/// secret, because the model may be somebody else's. A name with a line end in it is left out first of all: its second
+/// half could pass for another file.
+const LOOK: str = r#"most=$1; shift
+IFS='
+'; set -f
+secret='(secret|credential|passw|netrc|pgpass|kubeconfig|api[_-]?key|/token$|token[^/]*\.(txt|json|ya?ml|toml)$|/(auth|cookies?|env)\.(txt|json|ya?ml|toml)$|\.(pem|key|p8|p12|pfx|jks|jwk|keystore|kdbx|tfstate|env|db|sqlite3?)$|/id_[^/]*$)'
+find . -mindepth 1 -maxdepth 2 \( -name '.*' -o -name "*$IFS*" -o -name node_modules \) -prune -o -print > "$HOME/.names"
+grep -v -i -E "$secret" "$HOME/.names" | sort | head -n 61
+! grep -q -i -E "$secret" "$HOME/.names" || echo '(What sounds like a secret is left out.)'
+echo
+files() {
+    find . -mindepth 1 \( -name '.*' -o -name "*$IFS*" -o -name node_modules -o -name target -o -name build -o -name dist -o -name vendor -o -name venv -o -name __pycache__ \) -prune -o -type f "$@" -print |
+        grep -v -i -E "$secret" | head -n 5000 | sort
+}
+all=$(files)
+[ -n "$all" ] || exit 0
+new=; rest=
+if [ -e "$HOME/.looked" ]; then new=$(files -newer "$HOME/.looked" | head -n 60)
+elif [ "$(printf '%s\n' "$all" | wc -l)" -le 60 ]; then rest=$all; fi
+: > "$HOME/.looked"
+named=$({ [ -z "$new" ] || printf '%s\n' "$new"; for w; do printf '%s\n' "$all" | awk -v w="/$w" 'length($0) >= length(w) && substr($0, length($0) - length(w) + 1) == w' | head -n 3; done; } | awk '!had[$0]++')
+{ [ -z "$named" ] || wc -c $named; echo; [ -z "$rest" ] || wc -c $rest; } 2>/dev/null | awk -v most="$most" '
+    /^$/ { others = 1; next }
+    { at = index($0, "./"); if (!at) next; n = $1 + 0; f = substr($0, at) }
+    had[f]++ { next }
+    !others { if (sum + n <= most) { sum += n; print n, n, f } else if (tops++ < 6) print (n < 400 ? n : 400), n, f; next }
+    n > most { if (tops++ < 6) print (n < 400 ? n : 400), n, f; next }
+    { more += n; line[++k] = n " " n " " f }
+    END { if (sum + more <= most) for (i = 1; i <= k; i++) print line[i] }' |
+while IFS= read -r line; do rest=${line#* }; f=${rest#* }; printf '%s\n' "$line"; head -c "${line%% *}" "$f"; printf '\0%s\n' "$f"; done"#
+
+/// The program that looks.
+pub fn look(task: str, most_bytes: u64) -> hands.Run {
+    let args: Vec<str> = ["-c", LOOK.clone(), "sh", "${std.num.min(most_bytes, MOST)}"]
+    args.append_move(files_in(task))
+    hands.Run { program: "/bin/sh", args, seconds: 10, most_bytes: 1 << 20 }
+}
+
+/// The words of the task that could be files.
+fn files_in(task: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    for c in "$task ".chars() {
+        if c < 128 && (std.text.is_ascii_alnum(c.to_u8()) || c == '.' || c == '/' || c == '_' || c == '-') { word.push_scalar(c); continue }
+        while word.starts_with("./") { word = word[2..word.len()].clone() }
+        while word.ends_with(".") || word.ends_with("/") { word = word[0..word.len() - 1].clone() }
+        if out.len() < WORDS && word.len() > 2 && (word.contains(".") || word.contains("/")) && !out.contains(word) { out.push(word.clone()) }
+        word = ""
+    }
+    out
+}
+
+/// A file of the project, or its first lines.
+@derive(Eq, Show)
+pub struct File { pub path: str, pub text: str, pub whole: bool }
+
+/// The names, cleaned because they come from the project, and the files. Its full path is not told: models that know it
+/// begin every command with a needless cd.
+pub fn seen(out: [u8]) -> (str, Vec<File>) {
+    let at: u64 = 0
+    let n: u64 = 0
+    let names = ""
+    while at < out.len() {
+        let line = line_at(out, mut at)
+        if line.is_empty() { break }
+        n += 1
+        if n <= NAMES { names.push("\n${hands.clean(bare(line), 200)}") }
+    }
+    if n > NAMES { names.push("\n... and more") }
+    let files: Vec<File> = []
+    while at < out.len() {
+        let head = line_at(out, mut at)
+        let a = head.find(" ") ?? break
+        let b = a + 1 + (head[a + 1..head.len()].find(" ") ?? break)
+        let size = std.num.min(std.num.parse_u64(head[0..a]) ?? 0, out.len() - at)
+        let bytes = out[at..at + size]
+        at += size
+        // When this is not the end of that file, nothing after it can be trusted to be what it says.
+        if at == out.len() || out[at] != 0 { break }
+        at += 1
+        if line_at(out, mut at) != head[b + 1..head.len()] { break }
+        let path = bare(head[b + 1..head.len()])
+        if std.bytes.count_byte(bytes, 0) > 0 || path != hands.clean(path, 1_000) || path.contains("'") { continue }
+        let whole = head[0..a] == head[a + 1..b]
+        let text = std.text.from_utf8_lossy(bytes)
+        // read has a word to say about such line ends.
+        if text.contains("\r") { continue }
+        // The last line of a piece is seldom whole.
+        if !whole { text = text[0..(match try std.text.rfind(text, "\n") { .Ok(i) => i + 1, .Err(_) => 0 })].clone() }
+        if whole || !text.is_empty() { files.push(File { path, text, whole }) }
+    }
+    (if names.is_empty() { "The project folder is empty, but for what is hidden, if there is anything." } else { "In the project folder:\n$names" }, files)
+}
+
+/// The files, as if the model had asked for them: that is how it knows them best, and what stands in them is then a
+/// result like any other. Each is the call and what came of it. `first` sets the ids apart from those of earlier jobs.
+pub fn read(files: [File], kit: hands.Kit, first: u64) -> Vec<(hands.Call, str)> {
+    let out: Vec<(hands.Call, str)> = []
+    for f in files {
+        let id = "look${first + out.len()}"
+        let lines = std.text.count(f.text, "\n")
+        out.push(if kit == .Shell {
+            let how = if f.whole { "cat" } else { "head -n $lines" }
+            (hands.Call { id, tool: "bash", args: "{\"command\":${std.json.encode("$how '${f.path}'")}}" }, f.text.clone())
+        } else {
+            (hands.Call { id, tool: "read", args: "{\"path\":${std.json.encode(f.path)}${if f.whole { "" } else { ",\"lines\":$lines" }}}" }, hands.tools.numbered(f.text, f.whole))
+        })
+    }
+    out
+}
+
+/// Without the ./ in front, which models take for a part of the name.
+fn bare(path: str) -> str { path[(if path.starts_with("./") { 2u64 } else { 0 })..path.len()].clone() }
+
+fn line_at(all: [u8], mut at: u64) -> str {
+    let start = at
+    let end = std.bytes.find_byte(all, at, all.len(), '\n')
+    at = std.num.min(end + 1, all.len())
+    std.text.from_utf8_lossy(all[start..end])
+}

@@ -180,6 +180,22 @@ test "nothing it started is left, whatever way it ends" {
 }
 
 @target(os: "macos")
+test "a program that goes on copying itself leaves room for others" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("fence")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let p = place(t)?
+        let limits = "ulimit -Su; ulimit -Hu; ulimit -u 1000000 2>/dev/null || echo fixed"
+        let all = std.num.parse_u64(text(sh(ground(p, true)?, "ulimit -Hu")?.out).trim())?
+        let ran = text(sh(ground(p, false)?, limits)?.out)
+        let said = ran.trim().split("\n")
+        let most = std.num.parse_u64(said[0])?
+        assert said.len() == 3 && said[1] == said[0] && said[2] == "fixed"
+        assert most > 256 && most < all
+    }
+}
+
+@target(os: "macos")
 test "a program that ends its keeper is found out, and it reaches nobody else" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("fence")?

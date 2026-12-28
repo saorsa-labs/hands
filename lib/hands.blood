@@ -11,6 +11,11 @@ pub struct Tool { pub name: str, pub about: str, pub takes: str }
 @derive(Copy, Eq, Show)
 pub enum Kit { Four, Shell }
 
+/// How much the model may think before it speaks. `Once` is freely until it knows what to do, and little from then on.
+/// `Free` leaves it to the server.
+@derive(Copy, Eq, Show)
+pub enum Think { Off, Low, Once, Free }
+
 /// What the model asks for. `args` is as it came, and may be no JSON at all.
 @derive(Eq, Show, std.Json)
 pub struct Call { pub id: str, pub tool: str, pub args: str }
@@ -63,9 +68,11 @@ pub enum Trouble {
 
 /// The language model.
 pub service Model {
-    /// Asks it to go on. `on` hears each piece of what it says, thoughts too when the server does not set them apart, and "" again and again while nothing comes; at the
-    /// first no it ends as `Stopped`. `most` is how many tokens it may write.
-    fn ask(words: [Word], tools: [Tool], most: u64, on: (str) -> bool) -> Answer fails { Trouble }
+    /// Asks it to go on. `on` hears each piece of what it says, thoughts too when the server does not set them apart, and ""
+    /// again and again while nothing comes; at the first no it ends as `Stopped`. `most` is how many tokens it may write, its
+    /// thoughts among them. When it has thought for more than `patience` bytes and still says and calls nothing, it is broken
+    /// off, and the answer is cut.
+    fn ask(words: [Word], tools: [Tool], think: Think, patience: u64, most: u64, on: (str) -> bool) -> Answer fails { Trouble }
     /// How many tokens it can hold, when the server says so.
     fn window() -> Option<u64>
 }
@@ -108,6 +115,7 @@ pub struct Job {
     /// Added to the rules, from whoever gives the task. Never from a file of the project.
     pub rules: str = ""
     pub kit: Kit = .Four
+    pub think: Think = .Once
     /// A shell command that succeeds when the work is right. It runs in the fence too.
     pub check: str = ""
     /// How many tokens the model holds, for a server that does not say.

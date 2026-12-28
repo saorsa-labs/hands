@@ -31,7 +31,7 @@ fn tell_of(path: str, body: str) needs { http.ClientStubCtrl } { http.ClientStub
 fn go(words: [hands.Word], tools: [hands.Tool], stop: u64 = 1_000_000) -> (std.Result<hands.Answer, hands.Trouble>, str) needs { hands.Model } {
     let heard = ""
     let n: u64 = 0
-    let got = try hands.Model.ask(words, tools, 500, { s: str => heard.push(s); n += 1; n < stop })
+    let got = try hands.Model.ask(words, tools, .Free, 60, 500, { s: str => heard.push(s); n += 1; n < stop })
     (got, heard)
 }
 
@@ -76,9 +76,12 @@ test "what is sent is what every server takes, and a call that cannot be read do
         for i in 0..4 { sent.push(m.at(2)?.get("tool_calls")?.at(i)?.get("function")?.get("arguments")?.as_str() ?? "?") }
         assert sent == [r#"{"command":"ls"}"#, "{}", "{}", "{}"]
         assert m.at(3)?.get("role")?.as_str() == .Some("tool") && m.at(3)?.get("tool_call_id")?.as_str() == .Some("a")
+        assert (try hands.Model.ask(words, bash(), .Off, 60, 500, { _: str => true })).is_ok()
+        let .Json(off) = http.ClientStubCtrl.requests()[1].body else { assert false; return }
+        assert off.contains("\"reasoning_effort\":\"none\"")
         // Without tools there is no word of them, because some servers refuse an empty list.
         assert go([.You("Sum up.")], []).0.is_ok()
-        let .Json(bare) = http.ClientStubCtrl.requests()[1].body else { assert false; return }
+        let .Json(bare) = http.ClientStubCtrl.requests()[2].body else { assert false; return }
         assert !bare.contains("tools")
     }
 }
@@ -137,6 +140,16 @@ test "a reply that is no stream is understood too" {
         assert said(r#"{"choices":[{"finish_reason":"length","message":{"content":"Hal"}}]}"#).0 is .Ok(a) && a.cut
         for bad in ["{}", r#"{"choices":[]}"#, r#"{"choices":[{"message":null}]}"#] { assert trouble(200, bad) == (.Odd, 1) }
         for broken in ["{", "<html>", ""] { assert trouble(200, broken) == (.Odd, 7) }
+    }
+}
+
+test "a thought that takes too long is broken off, but not once it speaks" {
+    provide { std.tasks.PoolTasks, http.Client.Stub(.empty()), std.sys.Clock.Test, hands.Model.Http(place()) } {
+        let long = "round and round and round and round and round and round and round"
+        for start in [piece("{\"reasoning_content\":\"$long\"}"), piece("{\"content\":\"<think>$long\"}")] {
+            assert said("$start${piece(r#"{"content":"</think>\nYes."}"#, "stop")}", 200).0 is .Ok(a) && a.cut && a.text.is_empty() && a.thought.contains("round and") && a.calls.is_empty()
+        }
+        assert said("${piece(r#"{"content":"Yes."}"#)}${piece("{\"reasoning_content\":\"$long\"}")}${piece("{}", "stop")}").0 is .Ok(b) && !b.cut && b.text == "Yes."
     }
 }
 
@@ -240,7 +253,7 @@ test "it waits longer every time, goes on when the server is there, and gives up
     provide { std.tasks.PoolTasks, http.Client.Stub(.empty()), std.sys.Clock.Test, hands.Model.Http(place()) } {
         serve(503, "{}")
         let calls: u64 = 0
-        let got = try hands.Model.ask([.You("Go on.")], bash(), 500, { s: str =>
+        let got = try hands.Model.ask([.You("Go on.")], bash(), .Low, 60, 500, { s: str =>
             calls += 1
             // During the second pause, after one second and a half.
             if std.sys.Clock.Test.reading() == 1_500_000_000 { serve(200, piece(r#"{"content":"Here."}"#, "stop")) }
@@ -297,7 +310,7 @@ test "nothing that comes can be without end" {
         while big.len() < 900_000 { big = "$big$big" }
         // One line, all the text, a reply that is no stream, and the number of calls.
         assert trouble(200, "data: $big$big") == (.Odd, 1)
-        let much = "${piece("{\"reasoning_content\":\"${big[..900_000]}\"}")}"
+        let much = "${piece("{\"content\":\"${big[..900_000]}\"}")}"
         assert trouble(200, "$much$much$much$much$much$much$much$much$much$much") == (.Odd, 1)
         let long = "{\"a\":\"$big$big$big$big$big$big$big$big$big$big\"}"
         assert trouble(200, long) == (.Odd, 1)
@@ -312,7 +325,7 @@ test "nothing that comes can be without end" {
 }
 
 /// How much the model holds, by what is said at these three.
-fn held(models: str, props: str = "", ps: str = "") -> u64 needs { http.Client, http.ClientStubCtrl } {
+fn held(models: str, props: str = "", ps: str = "") -> u64 needs { http.Client, http.ClientStubCtrl, std.tasks.Tasks } {
     http.ClientStubCtrl.clear_routes()
     tell_of("/v1/models", models)
     if !props.is_empty() { tell_of("/props", props) }
@@ -339,14 +352,22 @@ test "how much the model holds is found where each server keeps it, and what it 
 }
 
 test "it finds the model that is wanted, or the only one" {
-    provide { http.Client.Stub(.empty()) } {
+    provide { std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         tell_of("/v1/models", r#"{"data":[{"id":"osprey-30b"}]}"#)
-        for at in [" $AT/v1/ ", "$AT/", AT] { assert (try hands.model.find(at, "", KEY)) == .Ok(place()) }
+        for at in [" $AT/v1/ ", "$AT/", AT] { assert (try hands.model.find(at, "", KEY)) == .Ok(hands.model.Place { tells: false, ..place() }) }
         assert (try hands.model.find(AT, "heron", "")) is .Err(.NoModel)
-        assert http.ClientStubCtrl.requests()[0].headers.get("authorization") == .Some("Bearer $KEY") && http.ClientStubCtrl.requests()[3].headers.get("authorization") is .None
+        assert http.ClientStubCtrl.requests()[0].headers.get("authorization") == .Some("Bearer $KEY") && http.ClientStubCtrl.requests()[9].headers.get("authorization") is .None
         http.ClientStubCtrl.clear_routes()
         tell_of("/v1/models", r#"{"data":[{"id":"osprey-30b"},{"id":"heron"}]}"#)
         assert (try hands.model.find(AT, "", "")) is .Err(.NoModel) && (try hands.model.find(AT, "heron", "")) is .Ok(p) && p.model == "heron"
+        // What it said is not asked for again, and only Ollama can say more later.
+        for (more, ps, holds, tells) in [(",\"max_model_len\":4096", "", Option<u64>.Some(4_096), false), ("", "{\"models\":[]}", Option<u64>.None, true)] {
+            http.ClientStubCtrl.clear_routes()
+            tell_of("/v1/models", "{\"data\":[{\"id\":\"heron\"$more}]}")
+            if !ps.is_empty() { tell_of("/api/ps", ps) }
+            let p = hands.model.find(AT, "heron", "")?
+            assert p.holds == holds && p.tells == tells
+        }
         for (body, want) in [("{\"data\":[]}", hands.Trouble.NoModel), ("{\"data\":[{}]}", hands.Trouble.NoModel), ("{}", hands.Trouble.Odd), ("<html>", hands.Trouble.Odd)] {
             http.ClientStubCtrl.clear_routes()
             tell_of("/v1/models", body)
@@ -398,7 +419,7 @@ fn silence(text: str, stop: u64, step: i64) -> Silence needs { std.sys.Net, std.
         let got = provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
             provide { std.sys.Clock.Test } {
                 std.sys.Clock.Test.set_step(std.time.millis(step))
-                try hands.model.answer(place, [.You("Go on.")], bash(), 500, { s: str => heard.push(s); looks = if s.is_empty() { looks + 1 } else { 0 }; looks < stop })
+                try hands.model.answer(place, [.You("Go on.")], bash(), .Low, 60, 500, { s: str => heard.push(s); looks = if s.is_empty() { looks + 1 } else { 0 }; looks < stop })
             }
         }
         (got, std.tasks.Task.join_ok(move server))
