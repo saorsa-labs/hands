@@ -3,7 +3,7 @@ namespace hands.room_tests
 
 /// What it is asked to sum up is in the summary, so that a test can see it.
 priv layer Sums(answer: str): hands.Model {
-    fn ask(words: [hands.Word], tools: [hands.Tool], most: u64, on: (str) -> bool) -> hands.Answer fails { hands.Trouble } {
+    fn ask(words: [hands.Word], tools: [hands.Tool], think: hands.Think, patience: u64, most: u64, on: (str) -> bool) -> hands.Answer fails { hands.Trouble } {
         if !on("") { fail .Stopped }
         if answer == "full" { fail .Full }
         if answer == "silent" { fail .Silent }
@@ -35,7 +35,7 @@ fn talk(n: u64, thought: u64, args: u64, result: u64) -> hands.room.Talk {
 
 fn sound(words: [hands.Word]) -> bool { hands.work_tests.sound(words) }
 
-fn fit(mut t: hands.room.Talk, s: hands.room.Space) -> std.Result<hands.room.Fitted, hands.Trouble> needs { hands.Model } { try hands.room.fit(mut t, s, [], std.u64.MAX, |_: str| -> bool { true }) }
+fn fit(mut t: hands.room.Talk, s: hands.room.Space) -> std.Result<hands.room.Fitted, hands.Trouble> needs { hands.Model } { try hands.room.fit(mut t, s, [], .Off, std.u64.MAX, |_: str| -> bool { true }) }
 
 test "a conversation that fits is left alone" {
     provide { Sums("x") } {
@@ -116,10 +116,10 @@ test "without a summary it goes on without the older steps, and it stops when it
     // A summary that could cost more than is left is not asked for.
     provide { Sums("silent") } {
         let t = talk(120, 0, 100, 100)
-        assert (try hands.room.fit(mut t, space(), [], 100, |_: str| -> bool { true })) is .Ok(f) && f.asks == 0 && f.to <= 4_000 && sound(t.words) && t.words[1] is .You(text) && text.contains("no longer known")
+        assert (try hands.room.fit(mut t, space(), [], .Off, 100, |_: str| -> bool { true })) is .Ok(f) && f.asks == 0 && f.to <= 4_000 && sound(t.words) && t.words[1] is .You(text) && text.contains("no longer known")
     }
     provide { Sums("silent") } { assert fit(mut talk(120, 0, 100, 100), space()) == .Err(.Silent) }
-    provide { Sums("x") } { assert (try hands.room.fit(mut talk(120, 0, 100, 100), space(), [], std.u64.MAX, |_: str| -> bool { false })) == .Err(.Stopped) }
+    provide { Sums("x") } { assert (try hands.room.fit(mut talk(120, 0, 100, 100), space(), [], .Off, std.u64.MAX, |_: str| -> bool { false })) == .Err(.Stopped) }
 }
 
 test "one huge result, one huge call or many at once cannot break it" {

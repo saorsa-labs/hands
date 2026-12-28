@@ -8,6 +8,7 @@ pub struct Wish {
     pub model: str = ""
     pub project: str = "."
     pub kit: hands.Kit = .Four
+    pub think: hands.Think = .Once
     pub check: str = ""
     /// A file with more rules.
     pub rules: str = ""
@@ -35,6 +36,7 @@ pub fn read(args: [str]) -> Option<Wish> {
             "--model" => w.model = v
             "--project" => w.project = v
             "--kit" => w.kit = match v { "four" => .Four, "shell" => .Shell, _ => return .None }
+            "--think" => w.think = match v { "none" => .Off, "low" => .Low, "once" => .Once, "full" => .Free, _ => return .None }
             "--check" => w.check = v
             "--rules" => w.rules = v
             "--window" => w.window = .Some(number(v, 1 << 32)?)

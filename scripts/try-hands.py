@@ -108,6 +108,8 @@ class Talk(http.server.BaseHTTPRequestHandler):
             s.asked.append(ask)
             # Without tools it is asked to sum up, which is no step of the work.
             step = say("The files were read one after the other. The next one follows.") if not ask.get("tools") else s.steps.pop(0) if len(s.steps) > 1 else s.steps[0]
+            # At the end it may be asked whether it is sure.
+            if len(s.steps) == 1 and [m for m in ask["messages"] if m["role"] == "user"][-1]["content"].startswith("Before this ends"): step = say("All is done.")
         s.came.set()
         if callable(step): step = step(len(s.asked))
         if "status" in step: return self.plain(step["status"], {"error": {"message": "loading"}}, **step.get("head", {}))
@@ -131,6 +133,12 @@ class Talk(http.server.BaseHTTPRequestHandler):
         raw = b"".join(b"data: " + json.dumps(l, ensure_ascii=False).encode() + b"\n\n" for l in lines) + b"data: [DONE]\n\n"
         self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.send_header("Transfer-Encoding", "chunked"); self.end_headers()
         self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        if step.get("broods"):
+            # Thinks until nobody listens any more.
+            b = b'data: {"choices": [{"index": 0, "delta": {"reasoning_content": "Or is it the other way round? "}, "finish_reason": null}]}\n\n'
+            try:
+                while True: self.wfile.write(b"%x\r\n" % len(b) + b + b"\r\n"); time.sleep(0.001)
+            except OSError: self.close_connection = True; return
         n = step.get("piece", len(raw))
         for i in range(0, len(raw), n):
             b = raw[i:i + n]; self.wfile.write(b"%x\r\n" % len(b) + b + b"\r\n"); self.wfile.flush()
@@ -187,7 +195,10 @@ class Place:
         # Nothing of the real surroundings, so that nothing real can get out.
         env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": self.home, "TMPDIR": self.temp, "LANG": "en_US.UTF-8", "FAKE_SECRET": self.word}
         p = subprocess.Popen([TOOL, "--at", model.at, "--key", self.key, "--project", self.project] + list(more), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd=self.dir)
-        p.stdin.write(b"Do what has to be done.\n"); p.stdin.close(); p.stdin = None
+        # One that refuses at once may be gone before it has read this.
+        try: p.stdin.write(b"Do what has to be done.\n"); p.stdin.close()
+        except BrokenPipeError: pass
+        p.stdin = None
         return p
 
     def end(self, p, model, limit=40):
@@ -229,11 +240,51 @@ def _(p):
     m = Model([call("read", path="birds.txt"), call("edit", path="birds.txt", old="osprey", new="kestrel"), bash("wc -l < birds.txt > count.txt; echo counted"), say("All done.")])
     got = p.run(m, "--check", "grep -q kestrel birds.txt && test -s count.txt"); done(got)
     need(p.read("birds.txt") == "heron\nkestrel\n", "the file was not edited")
-    need([l["tool"] for l in some(got, "doing")] == ["read", "edit", "bash"] and all(l["ok"] for l in some(got, "did")), "not every tool worked")
-    need([l["ok"] for l in some(got, "checked")] == [True], "it was not checked once")
+    need([l["tool"] for l in some(got, "doing")] == ["read", "read", "edit", "bash"] and all(l["ok"] for l in some(got, "did")), "not every tool worked")
+    need([l["ok"] for l in some(got, "checked")] == [False, True], "it was not checked after the change and at the end")
     need("osprey" in m.all() and "counted" in m.heard(), "the model did not see the results")
     need(got[1][-1]["asks"] == 4 and got[1][-1]["tokens"] > 0 and got[1][-1]["text"] == "All done.", "the last line is wrong")
     need(m.keys == {"Bearer " + KEY}, "the key was not given to the server")
+
+
+@case("a small job, with the project shown before it")
+def _(p):
+    p.write("birds.txt", "heron\nosprey\n"); p.write(".env", "hidden bird\n"); p.write("password.txt", "a bird to keep quiet about\n"); p.write("trees.txt", "oak\n")
+    m = Model([{"calls": [("edit", {"path": "birds.txt", "old": "osprey", "new": "kestrel"}), ("bash", {"command": "grep kestrel birds.txt"})]}, say("The osprey is a kestrel now.")]); got = p.run(m, "--think", "low"); done(got)
+    need(got[1][-1]["asks"] == 3 and p.read("birds.txt") == "heron\nkestrel\n", "it was not done in one answer, and a look back")
+    need("Before this ends" in m.asked[2]["messages"][-3]["content"] and "kestrel" in m.asked[2]["messages"][-1]["content"], "it was not shown at the end how the file is now")
+    need(len(m.asked[2]["messages"][-2]["tool_calls"]) == 1, "it was shown at the end what had not changed")
+    need(len(some(got, "said")) == 1, "what it said was told twice")
+    need("heron" in m.heard() and "osprey" in m.heard() and "hidden bird" not in m.all() and "keep quiet" not in m.all(), "the wrong files were shown")
+
+
+@case("a model that thinks without end")
+def _(p):
+    m = Model([{"broods": True}, bash("echo decided"), say("Here.")]); got = p.run(m, "--think", "low"); done(got)
+    need(len(m.asked) == 4 and "the other way round" in m.asked[1]["messages"][-2]["content"] and "decided" in m.heard(), "it did not go on from its thoughts")
+
+
+@case("names that try to pass for others")
+def _(p):
+    p.write("a ", "with a space\n"); p.write("b.txt", "after it\n"); p.write("deep\n./.env", "hidden bird\n"); p.write("odd\nname", "odd bird\n")
+    for name in ("api_key.json", "token", "auth.toml", "site.env"): p.write(name, "a bird to keep quiet about\n")
+    m = Model([say("Here.")]); done(p.run(m))
+    need("after it" in m.heard(), "a file with an odd name hid others")
+    need("sounds like a secret is left out" in m.all(), "it was not told that names were left out")
+    need(not any(w in m.all() for w in ("hidden bird", "odd bird", "keep quiet", "api_key", "site.env")), "it was shown what it should not be")
+
+
+@case("a model that thinks well once, and then acts")
+def _(p):
+    p.write("birds.txt", "heron\n")
+    m = Model([bash("ls"), call("write", path="birds.txt", content="kestrel\n"), say("Done.")]); done(p.run(m))
+    need([a.get("reasoning_effort") for a in m.asked] == [None, None, "low"], "it was asked to think %s" % [a.get("reasoning_effort") for a in m.asked])
+
+
+@case("a server that knows no word for how much to think")
+def _(p):
+    m = Model([{"status": 422}, bash("echo fine"), say("Here.")]); done(p.run(m, "--think", "low"))
+    need([m.asked[i].get("reasoning_effort") for i in range(3)] == ["low", None, None], "it did not ask again without the word")
 
 
 @case("busy twice, and then fine")

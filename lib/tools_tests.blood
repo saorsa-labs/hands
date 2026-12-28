@@ -60,21 +60,21 @@ fn args_of(tool: str, args: str) -> str {
 
 test "well-known other names are understood, and what is approved is what is done" {
     for name in ["bash", "shell", "Shell", "functions.exec_command", "bash<|channel|>commentary", "run_shell_command", "default_api:run_terminal_cmd"] {
-        assert args_of(name, r#"{"cmd":"ls"}"#) == r#"bash {"command":"ls","seconds":120}"#
+        assert args_of(name, r#"{"cmd":"ls"}"#) == r#"bash {"command":"ls"}"#
     }
-    assert args_of("container.exec", r#"{"cmd":["bash","-lc","ls -l | wc"]}"#) == r#"bash {"command":"ls -l | wc","seconds":120}"#
-    assert args_of("bash", r#"{"command":["echo","it's $HOME"]}"#) == r#"bash {"command":"'echo' 'it'\\''s $HOME'","seconds":120}"#
+    assert args_of("container.exec", r#"{"cmd":["bash","-lc","ls -l | wc"]}"#) == r#"bash {"command":"ls -l | wc"}"#
+    assert args_of("bash", r#"{"command":["echo","it's $HOME"]}"#) == r#"bash {"command":"'echo' 'it'\\''s $HOME'"}"#
     assert args_of("ReadFile", r#"{"file_path":"a","offset":"5","limit":3.0,"why":"I want to"}"#) == r#"read {"path":"a","from":5,"lines":3}"#
     assert args_of("view", r#"{"path":"a","start_line":5,"end_line":9}"#) == r#"read {"path":"a","from":5,"lines":5}"#
     assert args_of("str_replace", r#"{"path":"a","old_str":"x","new_str":""}"#) == r#"edit {"path":"a","old":"x","new":""}"#
     assert args_of("str_replace_based_edit_tool", r#"{"command":"create","path":"a","file_text":"x"}"#) == r#"write {"path":"a","content":"x"}"#
     assert args_of("bash", r#""{\"command\":\"ls\",\"timeout_ms\":1500}""#) == r#"bash {"command":"ls","seconds":2}"#
-    assert args_of("bash", r#"{"command":"ls","workdir":"."}"#) == r#"bash {"command":"ls","seconds":120}"#
+    assert args_of("bash", r#"{"command":"ls","workdir":"."}"#) == r#"bash {"command":"ls"}"#
     // Some know `timeout` in seconds, others in thousandths.
     assert args_of("bash", r#"{"command":"ls","timeout":30}"#).ends_with(":30}") && args_of("bash", r#"{"command":"ls","timeout":30000}"#).ends_with(":30}")
     // The real name counts, wherever the other stands. Saying it again changes nothing.
     assert args_of("bash", r#"{"cmd":"rm -r x","command":"ls","seconds":7}"#) == r#"bash {"command":"ls","seconds":7}"#
-    for (tool, args) in [("bash", r#"{"command":"ls","seconds":7}"#), ("read", r#"{"path":"a","from":1,"lines":2000}"#), ("edit", r#"{"path":"a","old":"\n\"","new":""}"#), ("write", r#"{"path":"a","content":""}"#)] {
+    for (tool, args) in [("bash", r#"{"command":"ls","seconds":7}"#), ("read", r#"{"path":"a"}"#), ("edit", r#"{"path":"a","old":"\n\"","new":""}"#), ("write", r#"{"path":"a","content":""}"#)] {
         assert args_of(tool, args) == "$tool $args"
     }
 }

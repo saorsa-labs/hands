@@ -65,7 +65,7 @@ pub fn all(kit: hands.Kit) -> Vec<hands.Tool> {
         }
         hands.Tool {
             name: "edit"
-            about: "Replaces one piece of a text file. `old` has to be in the file exactly once, with the same white space, and without the line numbers that read shows. If it is there more often, put some of the lines around it into `old` too. `new` comes in its place, and may be empty."
+            about: "Replaces one piece of a text file. `old` is as short as it can be, mostly one line: it has to be in the file exactly once, with the same white space, and without the line numbers that read shows. `new` comes in its place, and may be empty. For changes in several places, make several calls."
             takes: r#"{"type":"object","properties":{"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"}},"required":["path","old","new"]}"#
         }
         hands.Tool { name: "bash", about: bash, takes }
@@ -99,12 +99,13 @@ pub fn act(c: hands.Call, left_seconds: u64, go_on: () -> bool, most_bytes: u64 
 
 fn no(why: str) -> Acted { Acted { ok: false, text: why.clone() } }
 
+/// What goes without saying is left out, because the model takes its own calls as a pattern and would write it too.
 priv fn Deed.plain(d: Deed) -> (str, str) {
     match d {
-        .Read { path, from, lines } => ("read", "{\"path\":${std.json.encode(path)},\"from\":$from,\"lines\":$lines}")
+        .Read { path, from, lines } => ("read", "{\"path\":${std.json.encode(path)}${if from == 1 { "" } else { ",\"from\":$from" }}${if lines == MOST_LINES { "" } else { ",\"lines\":$lines" }}}")
         .Write { path, content } => ("write", "{\"path\":${std.json.encode(path)},\"content\":${std.json.encode(content)}}")
         .Edit { path, old, new } => ("edit", "{\"path\":${std.json.encode(path)},\"old\":${std.json.encode(old)},\"new\":${std.json.encode(new)}}")
-        .Bash { command, seconds } => ("bash", "{\"command\":${std.json.encode(command)},\"seconds\":$seconds}")
+        .Bash { command, seconds } => ("bash", "{\"command\":${std.json.encode(command)}${if seconds == SECONDS { "" } else { ",\"seconds\":$seconds" }}}")
     }
 }
 
@@ -263,6 +264,17 @@ fn read(path: str, from: u64, lines: u64, left: u64, most: u64, go_on: () -> boo
     let first = std.bytes.find_byte(got, 0, got.len(), '\n')
     if from == 1 && first > 0 && first < got.len() && got[first - 1] == '\r' { out.push("[Its lines end with \\r\\n. edit keeps that, write does not.]\n") }
     Acted { ok: true, text: out }
+}
+
+/// The text of a file as `read` shows it.
+pub fn numbered(text: str, whole: bool) -> str {
+    if text.is_empty() { return "[The file is empty.]" }
+    let out = ""
+    let lines = text.split("\n")
+    let n = if text.ends_with("\n") { lines.len() - 1 } else { lines.len() }
+    for i in 0..n { out.push("${i + 1}\t${lines[i]}\n") }
+    if !whole { out.push("[There is more. Read on from line ${n + 1}.]\n") }
+    out
 }
 
 fn write(path: str, content: [u8], left: u64, go_on: () -> bool) -> Acted needs { hands.Fence } fails { hands.Unfenced } {

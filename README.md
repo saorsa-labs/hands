@@ -20,6 +20,11 @@ LM Studio, vLLM or oMLX. It has to be on this computer. A model elsewhere needs 
 - **In that folder it needs no yes from you**, so give it one that git can bring back. The model reads what is in it, and
   so does whoever runs the model.
 - **`--check` names a command that succeeds when the work is right.** Until it does, "done" is not done.
+- **It wastes little time.** Nearly all of it goes into what the model writes, so it thinks well once, when it has read
+  the task and the files, and little after that (`--think none|low|once|full`). It is shown the project's files at the
+  start, when they are small or the task names them. Never by itself what is hidden or sounds like a secret.
+- **It looks back** with `--think low` or `none`. Without a check or tests, a model that says it is done is shown once what
+  it has changed, and is asked to hold it against the task.
 - **It copes with small models**: tools by other names, calls written into the text, broken arguments, thoughts in the
   wrong place, a server that is busy or still loading, and windows from 2,000 tokens up.
 - **It ends**: after an hour or 150 requests, unless you say otherwise with `--minutes`, `--asks` and `--tokens`. Ctrl-C

@@ -1,0 +1,31 @@
+/// What the model is shown before it asks.
+namespace hands.place_tests
+
+test "small files are given whole, large ones from their beginning, and names are cleaned" {
+    let (names, files) = hands.place.seen(std.bytes.of_str("./a.txt\n./b\u{1b}[2J.txt\n\n4 4 ./a.txt\negg\n\0./a.txt\n6 900 ./big.txt\none\ntw\0./big.txt\n3 3 ./b\u{1b}[2J.txt\nno\n\0./b\u{1b}[2J.txt\n"))
+    assert names == "In the project folder:\n\na.txt\nb[2J.txt"
+    assert files == [hands.place.File { path: "a.txt", text: "egg\n", whole: true }, hands.place.File { path: "big.txt", text: "one\n", whole: false }]
+    assert hands.place.seen([]).0 == "The project folder is empty, but for what is hidden, if there is anything."
+}
+
+test "a file that is shorter than it was a moment before cannot take from the next one" {
+    let files = hands.place.seen(std.bytes.of_str("./a\n./b\n./c\n\n4 4 ./a\negg\n\0./a\n9 9 ./b\n\0./b\n6 6 ./c\nsecret\0./c\n")).1
+    assert files == [hands.place.File { path: "a", text: "egg\n", whole: true }]
+}
+
+test "they stand there as if they had been asked for, and each call has its result" {
+    let files = [hands.place.File { path: "a.txt", text: "egg\n", whole: true }, hands.place.File { path: "log/b.txt", text: "one\ntwo\n", whole: false }]
+    let four = hands.place.read(files, .Four, 7)
+    assert four.len() == 2 && four[1].0 == hands.Call { id: "look8", tool: "read", args: "{\"path\":\"log/b.txt\",\"lines\":2}" }
+    assert four[0].0.id == "look7" && four[0].1 == "1\tegg\n" && four[1].1 == "1\tone\n2\ttwo\n[There is more. Read on from line 3.]\n"
+    assert hands.place.read(files, .Shell, 0)[1].0.args.contains("head -n 2 'log/b.txt'") && hands.place.read([], .Four, 1).is_empty()
+}
+
+test "whatever comes back, it stays standing" {
+    for s in ["\n", "a\n", "a\n\n", "a\n\n9999999999999999999999 1 ./a\nx", "a\n\n50 50 ./a\nshort", "a\n\n5", "a\n\n5 5", "a\n\n3 3 ./a\n\0\0\0"] { let _ = hands.place.seen(std.bytes.of_str(s)) }
+}
+
+test "of the task only words that can be files are looked for" {
+    let r = hands.place.look("Fix `src/tide.py`, ./a.txt and (notes.md). It is late; see e.g. $(rm x.y) 'z.c'", 1 << 40)
+    assert r.args[3] == "16000" && r.args[4..r.args.len()].to_vec() == ["src/tide.py", "a.txt", "notes.md", "e.g", "x.y", "z.c"]
+}

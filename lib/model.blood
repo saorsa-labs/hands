@@ -6,7 +6,15 @@ namespace hands.model
 /// Where a model is. `at` looks like `http://127.0.0.1:8080`, and `key` may be empty. It cannot be shown, so that the
 /// key is never printed by mistake.
 @derive(Eq)
-pub struct Place { pub at: str, pub model: str, pub key: str = "" }
+pub struct Place {
+    pub at: str
+    pub model: str
+    pub key: str = ""
+    /// How many tokens it holds, when the server said so while it was looked for.
+    pub holds: Option<u64> = .None
+    /// The server may say more about that later.
+    pub tells: bool = true
+}
 
 /// How long to wait before each new try, in seconds.
 const WAITS: [u64; 6] = [1, 2, 4, 8, 15, 30]
@@ -36,9 +44,10 @@ const CLOSE: str = "</tool_call>"
 struct Miss { why: hands.Trouble, again: bool }
 
 /// The model at `at`: `wanted`, or the only one that is there.
-pub fn find(at: str, wanted: str, key: str) -> Place needs { http.Client } fails { hands.Trouble } {
+pub fn find(at: str, wanted: str, key: str) -> Place needs { http.Client, std.tasks.Tasks } fails { hands.Trouble } {
     let place = Place { at: door(at)?, model: wanted.clone(), key: key.clone() }
-    let all = list(place, "/v1/models")?
+    let said = lists(place)
+    let all = said[0].clone()?
     let names: Vec<str> = []
     let i: u64 = 0
     let .Some(data) = all.get_view("data") else { fail hands.Trouble.Odd }
@@ -46,15 +55,18 @@ pub fn find(at: str, wanted: str, key: str) -> Place needs { http.Client } fails
     if wanted.is_empty() && names.len() == 1 && !names[0].is_empty() { place.model = names[0].clone() }
     if !names.contains(place.model) && names.contains("${place.model}:latest") { place.model = "${place.model}:latest" }
     if place.model.is_empty() || !names.contains(place.model) { fail hands.Trouble.NoModel }
+    place.holds = told(said, place.model)
+    // Ollama only knows once the model is loaded. No other server has this list.
+    place.tells = said[2].is_ok()
     place
 }
 
 /// The model at this place. It tries again by itself while the server is not there, loading or busy.
 pub layer hands.Model.Http(place: Place): hands.Model needs { http.Client, std.tasks.Tasks, std.sys.Clock } {
-    fn ask(words: [hands.Word], tools: [hands.Tool], most: u64, on: (str) -> bool) -> hands.Answer fails { hands.Trouble } {
-        answer(place, words, tools, most, on)?
+    fn ask(words: [hands.Word], tools: [hands.Tool], think: hands.Think, patience: u64, most: u64, on: (str) -> bool) -> hands.Answer fails { hands.Trouble } {
+        answer(place, words, tools, think, patience, most, on)?
     }
-    fn window() -> Option<u64> { room(place) }
+    fn window() -> Option<u64> { if place.holds.is_some() || !place.tells { place.holds } else { room(place) } }
 }
 
 /// The address without its end, when it is on this machine.
@@ -93,16 +105,21 @@ fn lost(e: http.ClientError) -> hands.Trouble {
 }
 
 /// How many tokens the model holds, when the server says so. How many it was trained with says nothing about how many this server lets in.
-fn room(place: Place) -> Option<u64> needs { http.Client } {
-    let all = try { list(place, "/v1/models")? } catch { _ => std.json.Value.Null }
-    if mine(all, "data", place.model) is .Some(m) {
+fn room(place: Place) -> Option<u64> needs { http.Client, std.tasks.Tasks } { told(lists(place), place.model) }
+
+/// Where servers say what they have and how much it holds, asked all at once.
+fn lists(place: Place) -> Vec<std.Result<std.json.Value, hands.Trouble>> needs { http.Client, std.tasks.Tasks } {
+    std.tasks.par_map(["/v1/models", "/props", "/api/ps"], { path => try list(place, path) })
+}
+
+fn told(said: [std.Result<std.json.Value, hands.Trouble>], model: str) -> Option<u64> {
+    let what = [match s { .Ok(v) => v.clone(), .Err(_) => std.json.Value.Null } for s in said]
+    if mine(what[0], "data", model) is .Some(m) {
         if m.get_view("meta") is .Some(meta) && size(meta, "n_ctx") is .Some(n) { return .Some(n) }
         for name in ["max_model_len", "context_length", "max_context_length", "context_window"] { if size(m, name) is .Some(n) { return .Some(n) } }
     }
-    let props = try { list(place, "/props")? } catch { _ => std.json.Value.Null }
-    if props.get_view("default_generation_settings") is .Some(s) && size(s, "n_ctx") is .Some(n) { return .Some(n) }
-    let running = try { list(place, "/api/ps")? } catch { _ => std.json.Value.Null }
-    if mine(running, "models", place.model) is .Some(m) { size(m, "context_length") } else { .None }
+    if what[1].get_view("default_generation_settings") is .Some(s) && size(s, "n_ctx") is .Some(n) { return .Some(n) }
+    if mine(what[2], "models", model) is .Some(m) { size(m, "context_length") } else { .None }
 }
 
 /// The entry of this model in a list of them.
@@ -150,7 +167,7 @@ struct Offered { @std.Json(rename: "type") kind: str, function: About }
 @derive(std.Json)
 struct Options { include_usage: bool }
 @derive(std.Json)
-struct Question { model: str, messages: Vec<Message>, @std.Json(omit_empty: true) tools: Vec<Offered>, max_tokens: u64, stream: bool, stream_options: Options }
+struct Question { model: str, messages: Vec<Message>, @std.Json(omit_empty: true) tools: Vec<Offered>, @std.Json(omit_empty: true) reasoning_effort: str, max_tokens: u64, stream: bool, stream_options: Options }
 
 fn message(w: hands.Word) -> Message {
     match w {
@@ -167,21 +184,22 @@ fn message(w: hands.Word) -> Message {
 
 fn whole(args: str) -> bool { try { std.json.Value.parse(args)?.is_object() } catch { _ => false } }
 
-fn question(model: str, words: [hands.Word], tools: [hands.Tool], most: u64) -> str {
+fn question(model: str, words: [hands.Word], tools: [hands.Tool], think: hands.Think, most: u64) -> str {
     let messages = [message(w) for w in words]
     let offered = [Offered { kind: "function", function: About { name: t.name.clone(), description: t.about.clone(), parameters: std.json.Value.parse(t.takes) ?? std.json.Value.Null } } for t in tools]
-    std.json.encode(Question { model: model.clone(), messages, tools: offered, max_tokens: most, stream: true, stream_options: Options { include_usage: true } })
+    let effort = match think { .Off => "none", .Low => "low", .Once | .Free => "" }
+    std.json.encode(Question { model: model.clone(), messages, tools: offered, reasoning_effort: effort, max_tokens: most, stream: true, stream_options: Options { include_usage: true } })
 }
 
-fn answer(place: Place, words: [hands.Word], tools: [hands.Tool], most: u64, on: (str) -> bool) -> hands.Answer needs { http.Client, std.tasks.Tasks, std.sys.Clock } fails { hands.Trouble } {
+fn answer(place: Place, words: [hands.Word], tools: [hands.Tool], think: hands.Think, patience: u64, most: u64, on: (str) -> bool) -> hands.Answer needs { http.Client, std.tasks.Tasks, std.sys.Clock } fails { hands.Trouble } {
     // The limits that count are in `listen`. These only end what nobody listens to any more.
     let limits = http.ClientTimeout { connect_ms: 10_000, headers_ms: 2 * FIRST_MS, total_ms: 0, idle_ms: 2 * FIRST_MS }
-    let r = signed(http.ClientRequest.post("${door(place.at)?}/v1/chat/completions"), place.key)?.with_json_body(question(place.model, words, tools, most)).with_timeout(limits)
+    let r = signed(http.ClientRequest.post("${door(place.at)?}/v1/chat/completions"), place.key)?.with_json_body(question(place.model, words, tools, think, most)).with_timeout(limits)
     let taken: Vec<str> = []
     for w in words { if w is .Said { calls, .. } { for c in calls { taken.push(c.id.clone()) } } }
     let tries: u64 = 0
     loop {
-        match try once(r, taken, !tools.is_empty(), on) {
+        match try once(r, taken, !tools.is_empty(), patience, on) {
             .Ok(a) => return a
             .Err(miss) => {
                 if !miss.again || tries == WAITS.len() { fail tidy(miss.why, place.key) }
@@ -214,12 +232,12 @@ fn tidy(t: hands.Trouble, key: str) -> hands.Trouble {
 /// What comes back, in the order in which it comes.
 enum Part { Head(u16), Bytes(Vec<u8>), Lost(hands.Trouble) }
 
-fn once(r: http.ClientRequest, taken: [str], may_call: bool, on: (str) -> bool) -> hands.Answer needs { http.Client, std.tasks.Tasks, std.sys.Clock } fails { Miss } {
+fn once(r: http.ClientRequest, taken: [str], may_call: bool, patience: u64, on: (str) -> bool) -> hands.Answer needs { http.Client, std.tasks.Tasks, std.sys.Clock } fails { Miss } {
     if !on("") { fail Miss { why: .Stopped, again: false } }
     let ch = std.sync.Channel.new<Part>(16)
     let got = scope {
         let t = fork { fetch(r, ch) }
-        let heard = try listen(ch, taken, may_call, on)
+        let heard = try listen(ch, taken, may_call, patience, on)
         std.sync.Channel.close(ch)
         std.tasks.Task.cancel(move t)
         heard
@@ -248,7 +266,7 @@ fn fetch(r: http.ClientRequest, ch: std.sync.Channel<Part>) needs { http.Client 
     std.sync.Channel.close(ch)
 }
 
-fn listen(ch: std.sync.Channel<Part>, taken: [str], may_call: bool, on: (str) -> bool) -> hands.Answer needs { std.sys.Clock } fails { Miss } {
+fn listen(ch: std.sync.Channel<Part>, taken: [str], may_call: bool, patience: u64, on: (str) -> bool) -> hands.Answer needs { std.sys.Clock } fails { Miss } {
     let ear = Ear {}
     let status: u16 = 0
     let since = std.sys.Clock.now()
@@ -270,6 +288,7 @@ fn listen(ch: std.sync.Channel<Part>, taken: [str], may_call: bool, on: (str) ->
             }
         }
         if !ear.tell(on) { fail Miss { why: .Stopped, again: false } }
+        if ear.broods() > patience { ear.cut = true; ear.done = true }
         if ear.done || (status != 200 && ear.raw.len() > MOST_LIST) { break }
     }
     if status != 200 { fail refused(status, std.text.from_utf8_lossy(ear.raw.view_of())) }
@@ -428,6 +447,9 @@ fn arguments(f: std.json.Value) -> str {
     let .Some(a) = f.get_view("arguments") else { return "" }
     if a.is_object() { a.encode() } else { a.as_str() ?? "" }
 }
+
+/// How long it has thought, while nothing but thoughts has come.
+fn Ear.broods(e: Ear) -> u64 { if e.slots.is_empty() && e.told == 0 && (e.text.is_empty() || e.text.trim_view().starts_with("<think>")) { e.thought.len() + e.text.len() } else { 0 } }
 
 /// Passes on what is new, or `""`, and says whether to go on. What may be a call waits for the end.
 fn Ear.tell(mut e: Ear, on: (str) -> bool) -> bool {

@@ -202,12 +202,26 @@ fn rules(g: Ground) -> str {
 /// has ended, or on a signal, this ends whatever the kernel lets it reach, which is what the program started and nothing
 /// else. Before anything starts it makes sure that it cannot reach us. Ids only go up, so one look from the lowest to the
 /// highest also meets a process that keeps handing on to the next; and it looks until nothing new was there three times.
-/// What has ended and was not collected by its parent still answers, so only new ones count. Its first byte says that it
-/// holds, and its last eight, which nobody is left to forge, how the program ended.
+/// What has ended and was not collected by its parent still answers, so only new ones count. The kernel gives ids out in
+/// turn, so soon after the start all of ours lie between the keeper's own and the newest, which a new child tells; in one
+/// second not a quarter of all ids can be used up. Some more are looked at for what comes meanwhile. Later it looks at all.
+/// A program that goes on copying itself would leave no room for anything else of its owner. So all of ours may only bring
+/// their processes to a little above what the whole machine runs at the start; what is above that is refused to ours alone.
+/// Its first byte says that it holds, and its last eight, which nobody is left to forge, how the program ended.
 const KEEPER: str = r#"
 my $us = getppid;
 $us > 1 && !kill(0, $us) && $! == 1 or exit 1;
-my $end = time + shift;
+# macOS: the size of the list of all processes (KERN_PROC_ALL, 648 bytes each), then RLIMIT_NPROC, which nobody can raise again.
+my ($all, $size, $had) = (pack("i3", 1, 14, 0), pack("Q", 0), pack("QQ", 0, 0));
+syscall(202, $all, 3, 0, $size, 0, 0) == 0 && syscall(194, 7, $had) == 0 or exit 1;
+my $most = int(unpack("Q", $size) / 648) + 256;
+my ($soft) = unpack "QQ", $had;
+$most = $soft if $soft < $most;
+$had = pack("QQ", $most, $most);
+syscall(195, 7, $had) == 0 or exit 1;
+my $since = time;
+my $turns = 0;
+my $end = $since + shift;
 my $stop;
 $SIG{$_} = sub { } for qw(HUP INT QUIT TERM CHLD);
 $SIG{USR1} = sub { $stop = 1 };
@@ -226,11 +240,20 @@ open STDOUT, ">", "/dev/null";
 until ($stop || time > $end || getppid != $us) {
     if (waitpid($kid, 1) == $kid) { $how = $?; last }
     select undef, undef, undef, 0.05;
+    $turns++;
+}
+sub ids {
+    my $new = $turns < 20 && abs(time - $since) < 2 ? fork : undef;
+    return 2 .. 99999 unless defined $new;
+    exit if !$new;
+    waitpid $new, 0;
+    # After the last one they begin again at a low one.
+    return map { $_ > 99999 ? $_ - 99998 : $_ } $$ .. $new + 2000 + ($new < $$ ? 99998 : 0);
 }
 my ($calm, %before) = 0;
 while ($calm < 3) {
     my %now;
-    for my $p (2 .. 99999) { $now{$p} = 1 if $p != $$ && kill(0, $p) && kill(9, $p) }
+    for my $p (ids()) { $now{$p} = 1 if $p != $$ && kill(0, $p) && kill(9, $p) }
     1 while waitpid(-1, 1) > 0;
     $calm = (grep { !$before{$_} } keys %now) ? 0 : $calm + 1;
     %before = %now;
@@ -238,8 +261,11 @@ while ($calm < 3) {
 syswrite STDERR, sprintf("%08d", $how);
 exit 0;
 "#
-/// The same first byte, where the program ends with its fence or has none.
-const MARK: str = r#"printf '\0' >&2; exec "$@""#
+/// The same first byte, where the program ends with its fence. A quarter of the processes that its owner may have stays
+/// free for the owner. Shells differ in the letter for it.
+const MARK: str = r#"for x in u p; do n=$(ulimit -$x 2>/dev/null) && case $n in "") ;; *[!0-9]*) ulimit -$x 32768 && break ;; *) ulimit -$x $((n - n / 4)) && break ;; esac; done 2>/dev/null; printf '\0' >&2; exec "$@""#
+/// And where it has none of ours. Then the limits are for whoever made the sandbox around us.
+const PLAIN: str = r#"printf '\0' >&2; exec "$@""#
 /// How long the keeper waits for us beyond the limit. It only matters when we are gone.
 const GRACE: u64 = 30
 const DAY: u64 = 86_400
@@ -260,7 +286,7 @@ pub fn command(os: std.os.Os, g: Ground, r: hands.Run) -> std.sys.Command {
             args = walls(g)
             args.append_move(["--", "/bin/sh"])
         }
-        args.append_move(["-c", MARK, "sh"])
+        args.append_move(["-c", if g.around { PLAIN } else { MARK }, "sh"])
     }
     args.push(r.program.clone())
     for a in r.args { args.push(a.clone()) }
@@ -422,11 +448,11 @@ fn watch(start: std.sys.Command, keeps: bool, r: hands.Run, go_on: () -> bool) -
             }
         }
         if open && given == r.input.len() { c.close_stdin(); open = false }
-        let some = ears.listen(mut c, if fed { 0 } else { 5 * MS })
-        if !some && ears.out.shut && ears.err.shut { std.sys.Clock.sleep(std.time.millis(5)) }
+        let _ = ears.listen(mut c, if fed { 0 } else { 5 * MS })
         match try c.try_wait() {
             .Ok(.Some(x)) => { exit = x; break }
-            .Ok(.None) => {}
+            // One that has shut both is about to end.
+            .Ok(.None) => if ears.out.shut && ears.err.shut { std.sys.Clock.sleep(std.time.millis(1)) }
             .Err(_) => fail no("Nobody can say whether it has ended.")
         }
         let now = std.sys.Clock.now()
