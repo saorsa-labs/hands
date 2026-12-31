@@ -407,7 +407,7 @@ struct Silence {
 }
 
 /// What comes of a server that says `text` and then nothing, when the clock goes on by `step` milliseconds at each look.
-fn silence(text: str, stop: u64, step: i64) -> Silence needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } fails { std.sys.IoError } {
+fn silence(text: str, stop: u64, step: i64) -> Silence needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, tls.Tls } fails { std.sys.IoError } {
     let listener = http.listen_on(http.LOOPBACK, 0)?
     defer std.sys.Net.close_quiet(move listener)
     let place = hands.model.Place { at: "http://127.0.0.1:${std.sys.Net.local_port(listener)?}", model: "osprey-30b" }
@@ -428,7 +428,7 @@ fn silence(text: str, stop: u64, step: i64) -> Silence needs { std.sys.Net, std.
 }
 
 test "it stops at once while a real server says nothing, and hangs up" {
-    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.DnsLookup, std.tasks.PoolTasks } {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.DnsLookup, std.tasks.PoolTasks, tls.Disabled } {
         // Before the first word, and after it.
         let a = silence("", 4, 0)?
         assert a.got is .Err(.Stopped) && a.ms < 10_000 && a.left
@@ -438,7 +438,7 @@ test "it stops at once while a real server says nothing, and hangs up" {
 }
 
 test "it waits ten minutes for the first word, five for the next, and not for what comes after the last" {
-    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.DnsLookup, std.tasks.PoolTasks } {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.DnsLookup, std.tasks.PoolTasks, tls.Disabled } {
         // It is asked once before the start, and not when the time is over.
         let a = silence("", 1_000, 30_000)?
         assert a.got is .Err(.Slow) && a.looks == 20 && a.left
