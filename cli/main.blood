@@ -33,7 +33,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     let watch = try { std.sys.Signals.open([.Int, .Term, .Hup])? } catch { _ => { tell("It could not be made sure that this can be stopped.\n"); return 1 } }
     defer { let _ = try std.sys.Signals.close(move watch) }
     let signals = match std.sys.Signals.poll_fd(watch) { .Some(fd) => fd.raw_fd(), .None => -1 }
-    let done = provide { http.DnsLookup, std.tasks.PoolTasks, std.os.Libc } {
+    let done = provide { http.DnsLookup, std.tasks.PoolTasks, std.os.Libc, tls.Disabled } {
         provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } { begin(wish, project, key, job, signals) }
     }
     if done.close is .Trouble(.Elsewhere) { tell("${hands_cli.lines.why(done.close)}\n"); return 2 }

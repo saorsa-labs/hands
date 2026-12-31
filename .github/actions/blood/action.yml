@@ -5,8 +5,8 @@ runs:
   steps:
     - shell: bash
       env:
-        BLOOD_VERSION: 0.0.26
-        BLOOD_SHA256: d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028
+        BLOOD_VERSION: 0.0.28
+        BLOOD_SHA256: 67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1
       run: |
         FILE="$RUNNER_TEMP/blood.tar.gz"
         curl -fsSL --proto '=https' --retry 3 -o "$FILE" "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/blood-$BLOOD_VERSION-macos-arm64.tar.gz"
