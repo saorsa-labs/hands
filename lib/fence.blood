@@ -10,6 +10,8 @@ pub struct Ground {
     pub own: str
     /// More folders that may be read. Programs are looked for in those that end in `/bin`.
     pub tools: Vec<str> = []
+    /// More folders that may be written, for a tool that keeps something in one place for all its runs.
+    pub also: Vec<str> = []
     /// The caller has fenced in this whole program already.
     pub around: bool = false
     /// Folders in the project where git keeps its things.
@@ -38,7 +40,7 @@ const SANDBOX_EXEC: str = "/usr/bin/sandbox-exec"
 fn no(why: str) -> hands.Unfenced { hands.Unfenced { why: why.clone() } }
 
 /// Checks the folders of a job. `own` is there already, and only you can open it. Links are followed first, so that none can hide where a folder is.
-pub fn ground(project: str, own: str, home: str, move tools: Vec<str>, around: bool) -> Ground needs { std.sys.Fs } fails { hands.Unfenced } {
+pub fn ground(project: str, own: str, home: str, move tools: Vec<str>, around: bool, move also: Vec<str> = []) -> Ground needs { std.sys.Fs } fails { hands.Unfenced } {
     let mac = std.os.target() is .MacOs
     if !mac && !(std.os.target() is .Linux) { fail no("There is no fence for this system.") }
     if !around {
@@ -59,8 +61,14 @@ pub fn ground(project: str, own: str, home: str, move tools: Vec<str>, around: b
             break
         }
     }
+    let writes: Vec<str> = []
+    for a in also {
+        let real = checked(a, home, false)?
+        if !folder(real) { fail no("$a is not a folder.") }
+        writes.push(real)
+    }
     let gits = gits_of(place)
-    Ground { project: place, own: mine, tools: more, around, gits }
+    Ground { project: place, own: mine, tools: more, also: writes, around, gits }
 }
 
 /// A path that means the same to everybody who reads it.
@@ -180,13 +188,16 @@ const RULES: str = r#"(version 1)
     (subpath (param "PROJECT")) (subpath (param "OWN")))
 ; Otherwise a link could take their place, and lead the next job elsewhere.
 (deny file-write-unlink (literal (param "PROJECT")) (literal (param "OWN")))
-; Git also looks into git folders further down, so none may be made there.
-(deny file-write* (require-all (subpath (param "PROJECT")) (regex #"/\.[gG][iI][tT](/|$)")))
 "#
 
 fn rules(g: Ground) -> str {
     let out = RULES.clone()
     for i in 0..g.tools.len() { out.push("(allow file-read* (subpath (param \"TOOL$i\")))(allow file-read-metadata (path-ancestors (param \"TOOL$i\")))\n") }
+    for i in 0..g.also.len() { out.push("(allow file-read* file-write* (subpath (param \"ALSO$i\")))(allow file-read-metadata (path-ancestors (param \"ALSO$i\")))(deny file-write-unlink (literal (param \"ALSO$i\")))\n") }
+    // Git also looks into git folders further down, so none may be made there. This comes after the folders above, so that
+    // none of them can allow it again.
+    out.push(r#"(deny file-write* (require-all (subpath (param "PROJECT")) (regex #"/\.[gG][iI][tT](/|$)")))"#)
+    out.push("\n")
     let places: Vec<str> = ["(string-append (param \"PROJECT\") \"/.git\")"]
     for i in 0..g.gits.len() { places.push("(param \"GIT$i\")") }
     for p in places { out.push("(allow file-write* (subpath $p))\n") }
@@ -278,6 +289,7 @@ pub fn command(os: std.os.Os, g: Ground, r: hands.Run) -> std.sys.Command {
         program = SANDBOX_EXEC
         args = ["-p", rules(g), "-D", "PROJECT=${g.project}", "-D", "OWN=${g.own}"]
         for i in 0..g.tools.len() { args.append_move(["-D", "TOOL$i=${g.tools[i]}"]) }
+        for i in 0..g.also.len() { args.append_move(["-D", "ALSO$i=${g.also[i]}"]) }
         for i in 0..g.gits.len() { args.append_move(["-D", "GIT$i=${g.gits[i]}"]) }
         args.append_move(["--", PERL, "-e", KEEPER, "${std.num.min(r.seconds, DAY) + GRACE}"])
     } else {
@@ -298,6 +310,7 @@ fn walls(g: Ground) -> Vec<str> {
     let out: Vec<str> = ["--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent", "--new-session", "--cap-drop", "ALL", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--ro-bind", "/usr", "/usr"]
     for p in ["/bin", "/sbin", "/lib", "/lib64", "/etc/alternatives", "/etc/ld.so.cache", "/etc/passwd", "/etc/group", "/etc/nsswitch.conf", "/etc/localtime"] { bind(mut out, "--ro-bind-try", p) }
     for t in g.tools { bind(mut out, "--ro-bind", t) }
+    for a in g.also { bind(mut out, "--bind", a) }
     bind(mut out, "--bind", g.project)
     bind(mut out, "--bind", g.own)
     bind(mut out, "--ro-bind-try", "${g.project}/.git")

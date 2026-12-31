@@ -20,6 +20,8 @@ pub struct Wish {
     pub key: str = ""
     /// More folders that may be read, for programs that lie elsewhere than those of the system.
     pub tools: Vec<str> = []
+    /// More folders that may be written.
+    pub also: Vec<str> = []
     pub around: bool = false
 }
 
@@ -46,6 +48,7 @@ pub fn read(args: [str]) -> Option<Wish> {
             "--keep" => w.keep = v
             "--key" => w.key = v
             "--tools" => w.tools.push(v)
+            "--also" => w.also.push(v)
             _ => return .None
         }
         i += 2
