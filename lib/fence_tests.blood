@@ -83,6 +83,18 @@ test "what lies outside can be neither read nor written, also not through a link
         assert works(g, "rmdir \"$$TMPDIR\"")? && works(g, "echo x > \"$$TMPDIR/x\"")?
         let open = hands.fence.ground(p.project, g.own, p.home, [p.out.clone()], false)?
         assert works(open, "cat ../out/note")? && !works(open, "echo x > ../out/note")?
+        // Where it may write, it still cannot put something else in the place of the folder, or leave git a command.
+        std.sys.Fs.make_dir_all("${p.project}/.git/hooks")?
+        let wide = hands.fence.ground(p.project, g.own, p.home, [], false, [p.out.clone(), "${p.project}/.git"])?
+        assert works(wide, "echo x > ../out/more && cat ../out/more")? && !works(wide, "echo x > ../new")?
+        assert !works(wide, "mv ../out ../else")? && !works(wide, "echo x > .git/hooks/pre-commit")?
+        std.sys.Fs.remove("${p.out}/more")?
+        // Also when the project lies in such a folder, or the other way round.
+        for (project, also) in [(p.project, "${p.project}/sub"), ("${p.out}/deep", p.out)] {
+            for x in ["sub", ".git/hooks"] { std.sys.Fs.make_dir_all("$project/$x")? }
+            let over = hands.fence.ground(project, g.own, p.home, [], false, [also.clone()])?
+            assert works(over, "echo x > sub/a")? && !works(over, "mkdir sub/.git")? && !works(over, "echo x > .git/hooks/pre-commit")?
+        }
     }
 }
 
@@ -282,6 +294,9 @@ test "a folder that would open too much is refused" {
         }
         assert (try hands.fence.ground(p.project, "${p.root}/own", "", [], true)).is_err()
         assert (try hands.fence.ground(p.project, "${p.root}/own", p.home, ["${p.home}/.ssh"], true)).is_err()
+        for bad in [p.home.clone(), "${p.home}/.ssh", "${p.home}/none", "${p.out}/note", "/private/tmp"] {
+            std.test.assert_eq(bad, (try hands.fence.ground(p.project, "${p.root}/own", p.home, [], true, [bad.clone()])).is_ok(), false)
+        }
         std.sys.Fs.create_dir_mode("${p.project}/own", 0o700)?
         assert (try hands.fence.ground(p.project, "${p.project}/own", p.home, [], true)) is .Err(u) && u.why.contains("lie in one another")
         assert (try hands.fence.ground(p.project, "${p.root}/none", p.home, [], true)).is_err()
@@ -304,22 +319,22 @@ test "a secret folder is known however it is written" {
 }
 
 test "paths come as parameters, and never as rules" {
-    let g = hands.fence.Ground { project: "/srv/a\")(allow default)", own: "/srv/own", tools: ["/srv/kit/bin", "/srv/x:y/bin", "/srv/lib"] }
+    let g = hands.fence.Ground { project: "/srv/a\")(allow default)", own: "/srv/own", tools: ["/srv/kit/bin", "/srv/x:y/bin", "/srv/lib"], also: ["/srv/locks"] }
     let r = hands.Run { program: "/bin/ls", args: ["-l"], seconds: 5 }
     let c = hands.fence.command(.MacOs, g, r)
-    assert c.program == "/usr/bin/sandbox-exec" && c.args[0] == "-p" && !c.args[1].contains("/srv") && c.args.contains("PROJECT=${g.project}") && c.args.contains("TOOL2=/srv/lib")
+    assert c.program == "/usr/bin/sandbox-exec" && c.args[0] == "-p" && !c.args[1].contains("/srv") && c.args.contains("PROJECT=${g.project}") && c.args.contains("TOOL2=/srv/lib") && c.args.contains("ALSO0=/srv/locks")
     assert c.args[c.args.len() - 3..] == ["35", "/bin/ls", "-l"]
     assert (c.env ?? []).contains("PATH=/srv/kit/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")
 }
 
 test "on Linux only what is named is there, and git is guarded in it" {
-    let g = hands.fence.Ground { project: "/srv/heron", own: "/srv/own", tools: ["/srv/kit"], gits: ["/srv/heron/.git"] }
+    let g = hands.fence.Ground { project: "/srv/heron", own: "/srv/own", tools: ["/srv/kit"], also: ["/srv/locks"], gits: ["/srv/heron/.git"] }
     let c = hands.fence.command(.Linux, g, hands.Run { program: "/bin/ls", args: [] })
     let all = std.text.join(c.args, " ")
     assert c.program == "/usr/bin/bwrap" && all.starts_with("--unshare-all ") && all.contains("--die-with-parent") && all.ends_with(" sh /bin/ls")
     let at: u64 = 0
     // What comes later lies on top.
-    for x in ["--tmpfs /tmp", "--ro-bind /srv/kit /srv/kit", "--bind /srv/heron /srv/heron", "--ro-bind-try /srv/heron/.git /srv/heron/.git", "--bind /srv/heron/.git /srv/heron/.git", "--ro-bind-try /srv/heron/.git/hooks /srv/heron/.git/hooks", "--chdir /srv/heron -- /bin/sh -c"] {
+    for x in ["--tmpfs /tmp", "--ro-bind /srv/kit /srv/kit", "--bind /srv/locks /srv/locks", "--bind /srv/heron /srv/heron", "--ro-bind-try /srv/heron/.git /srv/heron/.git", "--bind /srv/heron/.git /srv/heron/.git", "--ro-bind-try /srv/heron/.git/hooks /srv/heron/.git/hooks", "--chdir /srv/heron -- /bin/sh -c"] {
         at = all.find_from(x, at)?
     }
 }
