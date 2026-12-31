@@ -35,7 +35,8 @@ Everything a tool does goes through `Fence`, reading and writing files too. So a
 leads nowhere, and there is one place to get right. The command that checks the work runs in it too.
 
 **The fence.** Reads: the system's own programs and libraries, tool folders, the project. Writes: the project and a
-folder of its own for this job. Folders with programs of your own only when named with `--tools`. No network at all. No environment of ours. On macOS `sandbox-exec`, on Linux `bwrap`,
+folder of its own for this job. Folders with programs of your own only when named with `--tools`, and
+more that may be written only when named with `--also`. No network at all. No environment of ours. On macOS `sandbox-exec`, on Linux `bwrap`,
 elsewhere it refuses. `around` says that the whole program already runs in a sandbox, as under x0x-symphony; only the
 caller can say so, never a file in the project. When a command ends, is stopped or takes too long, everything it started
 is ended too.

@@ -15,7 +15,8 @@ LM Studio, vLLM or oMLX. It has to be on this computer. A model elsewhere needs 
 - **Four tools, or one.** read, write, edit and bash; or with `--kit shell` bash alone, which is enough for strong models.
 - **It works inside a fence.** What it runs can write in that folder and in one of its own that is removed at the end. It
   has no network and none of your environment, and of the rest of your files it reads only the system's programs and those
-  of Homebrew, and the folders that you name with `--tools`. Without a fence it runs nothing. The fence is `sandbox-exec`
+  of Homebrew, and the folders that you name with `--tools`. It can also write in those that you name with `--also`, for
+  a tool that keeps something in one place for all its runs. Without a fence it runs nothing. The fence is `sandbox-exec`
   on macOS and `bwrap` on Linux.
 - **In that folder it needs no yes from you**, so give it one that git can bring back. The model reads what is in it, and
   so does whoever runs the model.
